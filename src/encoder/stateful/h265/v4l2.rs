@@ -36,9 +36,11 @@ pub type V4L2H265Backend<Handle, CaptureBufferz> = V4L2Backend<Handle, CaptureBu
 pub type V4L2StatefulH265Encoder<Handle, CaptureBufferz> =
     StatefulEncoder<Handle, V4L2H265Backend<Handle, CaptureBufferz>>;
 
-impl From<Level> for VideoHEVCLevel {
-    fn from(value: Level) -> Self {
-        match value {
+impl TryFrom<Level> for VideoHEVCLevel {
+    type Error = UnsupportedError;
+
+    fn try_from(value: Level) -> Result<Self, Self::Error> {
+        Ok(match value {
             Level::L1 => VideoHEVCLevel::L1_0,
             Level::L2 => VideoHEVCLevel::L2_0,
             Level::L2_1 => VideoHEVCLevel::L2_1,
@@ -52,7 +54,9 @@ impl From<Level> for VideoHEVCLevel {
             Level::L6 => VideoHEVCLevel::L6_0,
             Level::L6_1 => VideoHEVCLevel::L6_1,
             Level::L6_2 => VideoHEVCLevel::L6_2,
-        }
+            // V4L2's HEVC level control names no level 8.5.
+            Level::L8_5 => return Err(UnsupportedError::Level),
+        })
     }
 }
 
@@ -108,7 +112,11 @@ where
 
         Self::apply_ctrl(&device, "h265 profile", profile)?;
 
-        Self::apply_ctrl(&device, "h265 level", VideoHEVCLevel::from(config.level))?;
+        let level = VideoHEVCLevel::try_from(config.level).map_err(|e| {
+            log::error!("Unrecognized h265 level for v4l2 backend: {:?}", config.level);
+            InitializationError::Unsupported(e)
+        })?;
+        Self::apply_ctrl(&device, "h265 level", level)?;
 
         Self::create(
             device,

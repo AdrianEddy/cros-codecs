@@ -92,6 +92,9 @@ pub enum UnsupportedError {
 
     #[error("unsupported profile")]
     Profile,
+
+    #[error("unsupported level")]
+    Level,
 }
 
 #[derive(Debug, Error)]

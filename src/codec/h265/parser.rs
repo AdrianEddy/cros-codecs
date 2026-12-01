@@ -327,6 +327,11 @@ pub enum Level {
     L6 = 180,
     L6_1 = 183,
     L6_2 = 186,
+    /// Level 8.5, `general_level_idc` 255: the level Annex A sets no limits
+    /// for (Table A.8 lists every level but 8.5). x265 marks every lossless
+    /// stream with it, since lossless coding keeps to no level's bit rate or
+    /// compression ratio.
+    L8_5 = 255,
 }
 
 impl TryFrom<u8> for Level {
@@ -347,6 +352,7 @@ impl TryFrom<u8> for Level {
             180 => Ok(Level::L6),
             183 => Ok(Level::L6_1),
             186 => Ok(Level::L6_2),
+            255 => Ok(Level::L8_5),
             _ => Err(format!("Invalid Level {}", value)),
         }
     }
@@ -662,7 +668,10 @@ pub struct ProfileTierLevel {
 
 impl ProfileTierLevel {
     pub fn max_luma_ps(&self) -> u32 {
-        // See Table A.8.
+        // See Table A.8. Level 8.5 has no MaxLumaPs: u32::MAX stands for it, a
+        // quarter of which is past every picture a SPS states (16888 x 16888
+        // luma samples at most), so Equation A-2 gives it the largest MaxDpbSize
+        // there is, 16, as no limit would.
         match self.general_level_idc {
             Level::L1 => 36864,
             Level::L2 => 122880,
@@ -671,6 +680,7 @@ impl ProfileTierLevel {
             Level::L3_1 => 983040,
             Level::L4 | Level::L4_1 => 2228224,
             Level::L5 | Level::L5_1 | Level::L5_2 => 8912896,
+            Level::L8_5 => u32::MAX,
             _ => 35651584,
         }
     }
@@ -4214,6 +4224,10 @@ impl Parser {
 #[cfg(test)]
 #[path = "nalu_type_tests.rs"]
 mod nalu_type_tests;
+
+#[cfg(test)]
+#[path = "level_tests.rs"]
+mod level_tests;
 
 #[cfg(test)]
 mod tests {
