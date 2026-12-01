@@ -54,8 +54,10 @@ impl TryFrom<Level> for VideoHEVCLevel {
             Level::L6 => VideoHEVCLevel::L6_0,
             Level::L6_1 => VideoHEVCLevel::L6_1,
             Level::L6_2 => VideoHEVCLevel::L6_2,
-            // V4L2's HEVC level control names no level 8.5.
-            Level::L8_5 => return Err(UnsupportedError::Level),
+            // V4L2's HEVC level control names no level past 6.2.
+            Level::L6_3 | Level::L7 | Level::L7_1 | Level::L7_2 | Level::L8_5 => {
+                return Err(UnsupportedError::Level);
+            }
         })
     }
 }

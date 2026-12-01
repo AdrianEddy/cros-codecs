@@ -26,6 +26,12 @@ const MAX_SPS_COUNT: usize = 16;
 const MAX_PPS_COUNT: usize = 64;
 // 7.4.7.1
 const MAX_REF_IDX_ACTIVE: u32 = 15;
+// A.4.1 b) and c): pic_width_in_luma_samples and pic_height_in_luma_samples are
+// at most Sqrt( MaxLumaPs * 8 ), largest at levels 7 to 7.2 (MaxLumaPs
+// 142606336). Level 8.5 sets no limit, leaving a decoder to examine the stream
+// for what it can decode (A.4.1's NOTE): this parser takes no dimension past the
+// largest any other level allows.
+const MAX_PIC_DIMENSION: u32 = 33776;
 
 // 7.4.3.2.1:
 // num_short_term_ref_pic_sets specifies the number of st_ref_pic_set( ) syntax
@@ -308,7 +314,8 @@ impl Header for NaluHeader {
 
 pub type Nalu<'a> = nalu::Nalu<'a, NaluHeader>;
 
-/// H265 levels as defined by table A.8.
+/// H265 levels as defined by table A.8 (ITU-T H.265 V9, 09/2023, the edition
+/// that adds levels 6.3, 7, 7.1 and 7.2).
 /// `general_level_idc` and `sub_layer_level_idc[ OpTid ]` shall be set equal to a
 /// value of 30 times the level number specified in Table A.8
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -327,6 +334,10 @@ pub enum Level {
     L6 = 180,
     L6_1 = 183,
     L6_2 = 186,
+    L6_3 = 189,
+    L7 = 210,
+    L7_1 = 213,
+    L7_2 = 216,
     /// Level 8.5, `general_level_idc` 255: the level Annex A sets no limits
     /// for (Table A.8 lists every level but 8.5). x265 marks every lossless
     /// stream with it, since lossless coding keeps to no level's bit rate or
@@ -352,6 +363,10 @@ impl TryFrom<u8> for Level {
             180 => Ok(Level::L6),
             183 => Ok(Level::L6_1),
             186 => Ok(Level::L6_2),
+            189 => Ok(Level::L6_3),
+            210 => Ok(Level::L7),
+            213 => Ok(Level::L7_1),
+            216 => Ok(Level::L7_2),
             255 => Ok(Level::L8_5),
             _ => Err(format!("Invalid Level {}", value)),
         }
@@ -667,12 +682,10 @@ pub struct ProfileTierLevel {
 }
 
 impl ProfileTierLevel {
-    pub fn max_luma_ps(&self) -> u32 {
-        // See Table A.8. Level 8.5 has no MaxLumaPs: u32::MAX stands for it, a
-        // quarter of which is past every picture a SPS states (16888 x 16888
-        // luma samples at most), so Equation A-2 gives it the largest MaxDpbSize
-        // there is, 16, as no limit would.
-        match self.general_level_idc {
+    /// MaxLumaPs (Table A.8), in luma samples, or `None` at level 8.5, which
+    /// Table A.8 sets no limits for (A.4.1).
+    pub fn max_luma_ps(&self) -> Option<u32> {
+        Some(match self.general_level_idc {
             Level::L1 => 36864,
             Level::L2 => 122880,
             Level::L2_1 => 245760,
@@ -680,9 +693,11 @@ impl ProfileTierLevel {
             Level::L3_1 => 983040,
             Level::L4 | Level::L4_1 => 2228224,
             Level::L5 | Level::L5_1 | Level::L5_2 => 8912896,
-            Level::L8_5 => u32::MAX,
-            _ => 35651584,
-        }
+            Level::L6 | Level::L6_1 | Level::L6_2 => 35651584,
+            Level::L6_3 => 80216064,
+            Level::L7 | Level::L7_1 | Level::L7_2 => 142606336,
+            Level::L8_5 => return None,
+        })
     }
 
     pub fn max_dpb_pic_buf(&self) -> u32 {
@@ -992,8 +1007,12 @@ pub struct Sps {
 }
 
 impl Sps {
+    /// MaxDpbSize, in pictures. Level 8.5 has no MaxLumaPs and A.4.2 states no
+    /// MaxDpbSize for it: it gets 16, the most Equation A-2 gives at any level.
     pub fn max_dpb_size(&self) -> usize {
-        let max_luma_ps = self.profile_tier_level.max_luma_ps();
+        let Some(max_luma_ps) = self.profile_tier_level.max_luma_ps() else {
+            return 16;
+        };
         let max_dpb_pic_buf = self.profile_tier_level.max_dpb_pic_buf();
 
         // Equation A-2
@@ -3180,8 +3199,8 @@ impl Parser {
         sps.chroma_array_type =
             if sps.separate_colour_plane_flag { 0 } else { sps.chroma_format_idc };
 
-        sps.pic_width_in_luma_samples = r.read_ue_bounded(1, 16888)?;
-        sps.pic_height_in_luma_samples = r.read_ue_bounded(1, 16888)?;
+        sps.pic_width_in_luma_samples = r.read_ue_bounded(1, MAX_PIC_DIMENSION)?;
+        sps.pic_height_in_luma_samples = r.read_ue_bounded(1, MAX_PIC_DIMENSION)?;
 
         sps.conformance_window_flag = r.read_bit()?;
         if sps.conformance_window_flag {
