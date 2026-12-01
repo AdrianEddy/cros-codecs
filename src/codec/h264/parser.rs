@@ -55,6 +55,10 @@ pub struct Rect<T> {
     pub max: Point<T>,
 }
 
+/// Table 7-1 – NAL unit type codes, every value `nal_unit_type` can hold. A
+/// decoder ignores the reserved types (17, 18, 22, 23) and the unspecified ones
+/// (0, 24-31), which shall not affect the decoding process (7.4.1): Dolby
+/// Vision carries its RPU in type 28 and its enhancement layer in type 30.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum NaluType {
     Unknown = 0,
@@ -74,9 +78,21 @@ pub enum NaluType {
     PrefixUnit = 14,
     SubsetSps = 15,
     DepthSps = 16,
+    Reserved17 = 17,
+    Reserved18 = 18,
     SliceAux = 19,
     SliceExt = 20,
     SliceDepth = 21,
+    Reserved22 = 22,
+    Reserved23 = 23,
+    Unspecified24 = 24,
+    Unspecified25 = 25,
+    Unspecified26 = 26,
+    Unspecified27 = 27,
+    Unspecified28 = 28,
+    Unspecified29 = 29,
+    Unspecified30 = 30,
+    Unspecified31 = 31,
 }
 
 impl TryFrom<u8> for NaluType {
@@ -101,9 +117,21 @@ impl TryFrom<u8> for NaluType {
             14 => Ok(NaluType::PrefixUnit),
             15 => Ok(NaluType::SubsetSps),
             16 => Ok(NaluType::DepthSps),
+            17 => Ok(NaluType::Reserved17),
+            18 => Ok(NaluType::Reserved18),
             19 => Ok(NaluType::SliceAux),
             20 => Ok(NaluType::SliceExt),
             21 => Ok(NaluType::SliceDepth),
+            22 => Ok(NaluType::Reserved22),
+            23 => Ok(NaluType::Reserved23),
+            24 => Ok(NaluType::Unspecified24),
+            25 => Ok(NaluType::Unspecified25),
+            26 => Ok(NaluType::Unspecified26),
+            27 => Ok(NaluType::Unspecified27),
+            28 => Ok(NaluType::Unspecified28),
+            29 => Ok(NaluType::Unspecified29),
+            30 => Ok(NaluType::Unspecified30),
+            31 => Ok(NaluType::Unspecified31),
             _ => Err(format!("Invalid NaluType {}", value)),
         }
     }
@@ -2681,6 +2709,10 @@ impl Header for NaluHeader {
         1
     }
 }
+
+#[cfg(test)]
+#[path = "nalu_type_tests.rs"]
+mod nalu_type_tests;
 
 #[cfg(test)]
 mod tests {

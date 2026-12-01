@@ -59,7 +59,11 @@ const DEFAULT_SCALING_LIST_2: [u8; 64] = [
     28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
 ];
 
-/// Table 7-1 – NAL unit type codes and NAL unit type classes
+/// Table 7-1 – NAL unit type codes and NAL unit type classes, every value
+/// `nal_unit_type` can hold. A decoder ignores the reserved types and the
+/// unspecified ones (48-63), which shall not affect the decoding process
+/// (7.4.2.2): Dolby Vision carries its RPU in UNSPEC62 and its enhancement
+/// layer in UNSPEC63.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NaluType {
     #[default]
@@ -111,6 +115,22 @@ pub enum NaluType {
     RsvNvcl45 = 45,
     RsvNvcl46 = 46,
     RsvNvcl47 = 47,
+    Unspec48 = 48,
+    Unspec49 = 49,
+    Unspec50 = 50,
+    Unspec51 = 51,
+    Unspec52 = 52,
+    Unspec53 = 53,
+    Unspec54 = 54,
+    Unspec55 = 55,
+    Unspec56 = 56,
+    Unspec57 = 57,
+    Unspec58 = 58,
+    Unspec59 = 59,
+    Unspec60 = 60,
+    Unspec61 = 61,
+    Unspec62 = 62,
+    Unspec63 = 63,
 }
 
 impl TryFrom<u32> for NaluType {
@@ -166,6 +186,22 @@ impl TryFrom<u32> for NaluType {
             45 => Ok(NaluType::RsvNvcl45),
             46 => Ok(NaluType::RsvNvcl46),
             47 => Ok(NaluType::RsvNvcl47),
+            48 => Ok(NaluType::Unspec48),
+            49 => Ok(NaluType::Unspec49),
+            50 => Ok(NaluType::Unspec50),
+            51 => Ok(NaluType::Unspec51),
+            52 => Ok(NaluType::Unspec52),
+            53 => Ok(NaluType::Unspec53),
+            54 => Ok(NaluType::Unspec54),
+            55 => Ok(NaluType::Unspec55),
+            56 => Ok(NaluType::Unspec56),
+            57 => Ok(NaluType::Unspec57),
+            58 => Ok(NaluType::Unspec58),
+            59 => Ok(NaluType::Unspec59),
+            60 => Ok(NaluType::Unspec60),
+            61 => Ok(NaluType::Unspec61),
+            62 => Ok(NaluType::Unspec62),
+            63 => Ok(NaluType::Unspec63),
             _ => Err(format!("Invalid NaluType {}", value)),
         }
     }
@@ -4174,6 +4210,10 @@ impl Parser {
         self.active_ppses.get(&pps_id)
     }
 }
+
+#[cfg(test)]
+#[path = "nalu_type_tests.rs"]
+mod nalu_type_tests;
 
 #[cfg(test)]
 mod tests {
