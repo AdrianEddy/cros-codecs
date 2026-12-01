@@ -5,7 +5,8 @@
 //! Host (GPU-independent) unit tests for the H.264 predictor: the caller's CICP colour
 //! description in the SPS VUI (`video_signal_type` + `colour_description`), round-tripped
 //! through the synthesizer and the parser; the slices' NAL unit headers and picture counters;
-//! and which parameter sets each access unit states, across retunes.
+//! which parameter sets each access unit states, across retunes; and how the low-delay predictor
+//! codes on after a request its backend refused.
 
 use std::io::Cursor;
 use std::rc::Rc;
@@ -474,4 +475,64 @@ fn a_tune_before_the_first_frame_shapes_the_first_idr() {
     assert_eq!(requests[0].pps.pic_init_qp_minus26 + 26, 22);
     assert_eq!(requests[0].sps.vui_parameters.time_scale, 100);
     assert_eq!(requests[1].parameter_sets, ParameterSets::None);
+}
+
+/// A request its backend refused never returns its reconstruction: `StatelessEncoder::execute`
+/// fails at `encode_slice` after `LowDelay::next_request` took the frame, dropped the references
+/// (a key frame clears them, an H.264 P frame takes them) and advanced the counter. The frame
+/// after it then waits for a reference that never comes, and so does a forced key frame queued
+/// behind that one; a key frame asked for with the very next frame codes at once, as an IDR that
+/// opens a new sequence, and the stream codes on from it. Refused: the first frame (radeonsi's
+/// case, an IDR), and a P frame.
+#[test]
+fn after_a_refused_request_only_a_forced_keyframe_codes() {
+    let forced = |n| FrameMetadata { force_keyframe: true, ..frame_meta(n) };
+    for refused in [0u64, 3] {
+        // The frames before `refused` code; frame `refused` is requested as `StatelessEncoder`
+        // asks, and the request is dropped (refused), so its reconstruction never comes back.
+        let refuse = |pred: &mut LowDelayH264<(), ()>| {
+            encode_through(pred, refused, |_| None);
+            let request = pred.new_frame((), frame_meta(refused)).unwrap();
+            assert_eq!(request.len(), 1, "refused {refused}: the frame is requested");
+            assert_eq!(request[0].is_idr, refused == 0, "refused {refused}: an IDR or a P frame");
+        };
+
+        let mut stalled = predictor(30);
+        refuse(&mut stalled);
+        assert!(
+            stalled.new_frame((), frame_meta(refused + 1)).unwrap().is_empty(),
+            "refused {refused}: the next frame waits for a reference"
+        );
+        assert!(
+            stalled.new_frame((), forced(refused + 2)).unwrap().is_empty(),
+            "refused {refused}: a forced key frame behind it waits too"
+        );
+
+        let mut recovered = predictor(30);
+        refuse(&mut recovered);
+        let key = recovered.new_frame((), forced(refused + 1)).unwrap();
+        assert_eq!(key.len(), 1, "refused {refused}: the forced key frame is requested at once");
+        let key = &key[0];
+        assert!(key.is_idr && key.parameter_sets == ParameterSets::SpsAndPps, "refused {refused}");
+        assert_eq!(in_band_nal_types(key), [NaluType::Sps, NaluType::Pps], "refused {refused}");
+        assert_eq!(key.slice_nal_header(), (3, NaluType::SliceIdr), "refused {refused}");
+        assert_eq!(
+            (key.dpb_meta.frame_num, key.header.frame_num, key.dpb_meta.poc),
+            (0, 0, 0),
+            "refused {refused}: a new sequence"
+        );
+        assert!(key.ref_list_0.is_empty(), "refused {refused}");
+
+        let recon = DpbEntry { recon_pic: (), meta: key.dpb_meta.clone() };
+        assert!(
+            recovered.new_frame((), frame_meta(refused + 2)).unwrap().is_empty(),
+            "refused {refused}: the next frame waits for the IDR's reconstruction"
+        );
+        let p = recovered.reconstructed(recon).unwrap();
+        assert_eq!(p.len(), 1, "refused {refused}: the frame after the IDR codes off it");
+        assert!(!p[0].is_idr, "refused {refused}");
+        assert_eq!((p[0].dpb_meta.frame_num, p[0].dpb_meta.poc), (1, 2), "refused {refused}");
+        let refs: Vec<i32> = p[0].ref_list_0.iter().map(|r| r.meta.poc).collect();
+        assert_eq!(refs, [0], "refused {refused}: its one reference is the IDR");
+    }
 }
