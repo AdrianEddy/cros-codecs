@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::iter::zip;
 use std::num::NonZeroUsize;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::ptr::NonNull;
 #[cfg(feature = "vaapi")]
 use std::rc::Rc;
@@ -36,7 +36,6 @@ use nix::sys::mman::mmap;
 use nix::sys::mman::munmap;
 use nix::sys::mman::MapFlags;
 use nix::sys::mman::ProtFlags;
-use nix::unistd::dup;
 
 #[cfg(feature = "vaapi")]
 use libva::{
@@ -338,19 +337,9 @@ pub struct GenericDmaVideoFrame {
 }
 
 impl Clone for GenericDmaVideoFrame {
+    /// [`Self::try_clone`], panicking where it fails (a process out of file descriptors).
     fn clone(&self) -> Self {
-        Self {
-            // SAFETY: This is safe because we are dup'ing the fd, giving the clone'd
-            // GenericDmaVideoFrame ownership of the new fd.
-            dma_handles: self
-                .dma_handles
-                .iter()
-                .map(|x| unsafe {
-                    File::from_raw_fd(dup(x.as_raw_fd()).expect("Could not dup DMAbuf FD!"))
-                })
-                .collect(),
-            layout: self.layout.clone(),
-        }
+        self.try_clone().expect("Could not dup DMAbuf FD!")
     }
 }
 
@@ -385,17 +374,18 @@ impl GenericDmaVideoFrame {
         self.layout.planes.iter().map(|x| x.offset).collect()
     }
 
-    // A fallible sibling of the `Clone` impl. The
-    // decode-target re-import (`to_native_handle`) needs a dup'd descriptor per
-    // call; under fd exhaustion (`EMFILE`) `Clone` would `.expect()`-panic, so the
-    // hot path uses this and propagates the error as `Result<_, String>` instead.
-    pub fn try_clone(&self) -> Result<Self, String> {
-        let mut dma_handles = Vec::with_capacity(self.dma_handles.len());
-        for x in &self.dma_handles {
-            // SAFETY: `dup` returns a fresh valid fd owned by the new `File`.
-            let fd = dup(x.as_raw_fd()).map_err(|e| format!("Could not dup DMAbuf FD: {e}"))?;
-            dma_handles.push(unsafe { File::from_raw_fd(fd) });
-        }
+    /// The same frame over duplicates of its DMA-BUF descriptors, which the copy owns: the
+    /// fallible sibling of the `Clone` impl, which panics where this fails. The VA-API re-import
+    /// (`to_native_handle`) needs a duplicate per call, and so does a client handing one frame
+    /// to the encoder again and again.
+    ///
+    /// Each duplicate is std's [`File::try_clone`], close-on-exec (`F_DUPFD_CLOEXEC`), so a
+    /// process the client spawns meanwhile inherits none of the frame's buffers. The error is
+    /// the `dup`'s own, whose errno tells a process out of descriptors (`EMFILE`), which passes
+    /// once descriptors close, from a descriptor that is not open.
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        let dma_handles =
+            self.dma_handles.iter().map(File::try_clone).collect::<std::io::Result<_>>()?;
         Ok(Self { dma_handles, layout: self.layout.clone() })
     }
 
@@ -562,6 +552,8 @@ impl VideoFrame for GenericDmaVideoFrame {
             _ => return Err("Format unsupported for VA-API export".to_string()),
         };
 
+        // A failed dup, including `EMFILE`, is an error rather than a panic.
+        let descriptor = self.try_clone().map_err(|e| format!("Could not dup DMAbuf FD: {e}"))?;
         let mut ret = display
             .create_surfaces(
                 rt_format,
@@ -570,11 +562,14 @@ impl VideoFrame for GenericDmaVideoFrame {
                 self.resolution().height,
                 // TODO: Should we add USAGE_HINT_ENCODER support?
                 Some(UsageHint::USAGE_HINT_DECODER),
-                // A failed dup, including `EMFILE`, is an error rather than a panic.
-                vec![self.try_clone()?],
+                vec![descriptor],
             )
             .map_err(|_| "Error importing GenericDmaVideoFrame to VA-API".to_string())?;
 
         Ok(ret.pop().unwrap())
     }
 }
+
+#[cfg(test)]
+#[path = "generic_dma_video_frame_tests.rs"]
+mod tests;
