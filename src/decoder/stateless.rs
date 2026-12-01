@@ -480,4 +480,7 @@ where
 }
 
 #[cfg(test)]
+mod host_backend;
+
+#[cfg(test)]
 mod show_existing_frame_tests;

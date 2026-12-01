@@ -1,0 +1,236 @@
+// Copyright 2026 The ChromiumOS Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! A host-only decoder backend for the stateless decoders' tests: it decodes
+//! nothing, numbers the pictures it is asked to decode, records the timestamp
+//! each was decoded under, and hands out handles that say which picture they
+//! show. Each codec's backend trait is implemented beside the tests that drive
+//! it (`show_existing_frame_tests` for AV1 and VP9, `h264::mvc_tests`).
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::decoder::stateless::DecodeError;
+use crate::decoder::stateless::NewPictureError;
+use crate::decoder::stateless::NewPictureResult;
+use crate::decoder::stateless::StatelessCodec;
+use crate::decoder::stateless::StatelessDecoder;
+use crate::decoder::stateless::StatelessDecoderBackend;
+use crate::decoder::stateless::StatelessDecoderBackendPicture;
+use crate::decoder::stateless::StatelessVideoDecoder;
+use crate::decoder::BlockingMode;
+use crate::decoder::DecodedHandle;
+use crate::decoder::DecoderEvent;
+use crate::decoder::StreamInfo;
+use crate::video_frame::ReadMapping;
+use crate::video_frame::VideoFrame;
+use crate::video_frame::WriteMapping;
+use crate::DecodedFormat;
+use crate::Fourcc;
+use crate::Resolution;
+
+/// A frame with no memory: the backend decodes nothing into it.
+#[derive(Debug)]
+pub(super) struct HostFrame;
+
+impl VideoFrame for HostFrame {
+    #[cfg(feature = "v4l2")]
+    type NativeHandle = v4l2r::memory::MmapHandle;
+
+    #[cfg(feature = "vaapi")]
+    type MemDescriptor = ();
+    #[cfg(feature = "vaapi")]
+    type NativeHandle = libva::Surface<()>;
+
+    fn fourcc(&self) -> Fourcc {
+        Fourcc::from(b"NV12")
+    }
+
+    fn resolution(&self) -> Resolution {
+        Resolution { width: 0, height: 0 }
+    }
+
+    fn get_plane_size(&self) -> Vec<usize> {
+        unreachable!("the host backend maps no frame")
+    }
+
+    fn get_plane_pitch(&self) -> Vec<usize> {
+        unreachable!("the host backend maps no frame")
+    }
+
+    fn map<'a>(&'a self) -> Result<Box<dyn ReadMapping<'a> + 'a>, String> {
+        unreachable!("the host backend maps no frame")
+    }
+
+    fn map_mut<'a>(&'a mut self) -> Result<Box<dyn WriteMapping<'a> + 'a>, String> {
+        unreachable!("the host backend maps no frame")
+    }
+
+    #[cfg(feature = "v4l2")]
+    fn fill_v4l2_plane(&self, _index: usize, _plane: &mut v4l2r::bindings::v4l2_plane) {
+        unreachable!("the host backend queues no V4L2 buffer")
+    }
+
+    #[cfg(feature = "v4l2")]
+    fn process_dqbuf(
+        &mut self,
+        _device: Arc<v4l2r::device::Device>,
+        _format: &v4l2r::Format,
+        _buf: &v4l2r::ioctl::V4l2Buffer,
+    ) {
+        unreachable!("the host backend queues no V4L2 buffer")
+    }
+
+    #[cfg(feature = "vaapi")]
+    fn to_native_handle(
+        &self,
+        _display: &Rc<libva::Display>,
+    ) -> Result<Self::NativeHandle, String> {
+        unreachable!("the host backend creates no VA surface")
+    }
+}
+
+/// A picture the host backend was asked to decode: its decode order and the
+/// timestamp it was decoded under.
+#[derive(Debug)]
+pub(super) struct HostPicture {
+    pub(super) index: usize,
+    pub(super) decoded_at: u64,
+    frame: Arc<HostFrame>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct HostHandle {
+    pub(super) picture: Rc<HostPicture>,
+    pub(super) timestamp: u64,
+}
+
+impl DecodedHandle for HostHandle {
+    type Frame = HostFrame;
+
+    fn video_frame(&self) -> Arc<HostFrame> {
+        Arc::clone(&self.picture.frame)
+    }
+
+    fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+
+    fn coded_resolution(&self) -> Resolution {
+        Resolution { width: 0, height: 0 }
+    }
+
+    fn display_resolution(&self) -> Resolution {
+        Resolution { width: 0, height: 0 }
+    }
+
+    fn is_ready(&self) -> bool {
+        true
+    }
+
+    fn sync(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// The picture being decoded: its timestamp and the frame `alloc_cb` gave it.
+pub(super) struct PendingPicture {
+    timestamp: u64,
+    frame: HostFrame,
+}
+
+#[derive(Default)]
+pub(super) struct HostBackend {
+    stream_info: Option<StreamInfo>,
+    decoded: Cell<usize>,
+}
+
+impl HostBackend {
+    /// Publish a sequence of `width` x `height` pictures that holds
+    /// `min_num_frames` of them.
+    pub(super) fn negotiate(&mut self, width: u32, height: u32, min_num_frames: usize) {
+        let resolution = Resolution { width, height };
+        self.stream_info = Some(StreamInfo {
+            format: DecodedFormat::NV12,
+            coded_resolution: resolution,
+            display_resolution: resolution,
+            min_num_frames,
+        });
+    }
+
+    pub(super) fn pending_picture(
+        timestamp: u64,
+        alloc_cb: &mut dyn FnMut() -> Option<HostFrame>,
+    ) -> NewPictureResult<PendingPicture> {
+        let frame = alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?;
+        Ok(PendingPicture { timestamp, frame })
+    }
+
+    pub(super) fn submit(&self, picture: PendingPicture) -> HostHandle {
+        let index = self.decoded.get();
+        self.decoded.set(index + 1);
+        HostHandle {
+            picture: Rc::new(HostPicture {
+                index,
+                decoded_at: picture.timestamp,
+                frame: Arc::new(picture.frame),
+            }),
+            timestamp: picture.timestamp,
+        }
+    }
+}
+
+impl StatelessDecoderBackend for HostBackend {
+    type Handle = HostHandle;
+
+    fn stream_info(&self) -> Option<&StreamInfo> {
+        self.stream_info.as_ref()
+    }
+
+    fn reset_backend(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn duplicate_handle(&self, handle: &HostHandle, timestamp: u64) -> HostHandle {
+        HostHandle { picture: Rc::clone(&handle.picture), timestamp }
+    }
+}
+
+/// Decode `units` in order, unit `i` under timestamp `i`, and return every output
+/// in output order.
+pub(super) fn decode_units<C>(units: &[Vec<u8>]) -> Vec<HostHandle>
+where
+    C: StatelessCodec,
+    C::DecoderState<HostHandle, PendingPicture>: Default,
+    HostBackend: StatelessDecoderBackendPicture<C, Picture = PendingPicture>,
+    StatelessDecoder<C, HostBackend>: StatelessVideoDecoder<Handle = HostHandle>,
+{
+    let mut decoder =
+        StatelessDecoder::<C, HostBackend>::new(HostBackend::default(), BlockingMode::Blocking)
+            .expect("a decoder on the host backend");
+    let mut outputs = Vec::new();
+    let mut drain = |decoder: &mut StatelessDecoder<C, HostBackend>| {
+        while let Some(event) = decoder.next_event() {
+            match event {
+                DecoderEvent::FrameReady(handle) => outputs.push(handle),
+                DecoderEvent::FormatChanged => (),
+            }
+        }
+    };
+    for (timestamp, unit) in units.iter().enumerate() {
+        let mut consumed = 0;
+        while consumed < unit.len() {
+            match decoder.decode(timestamp as u64, &unit[consumed..], &mut || Some(HostFrame)) {
+                Ok(n) => consumed += n,
+                Err(DecodeError::CheckEvents) => (),
+                Err(e) => panic!("unit {timestamp}: {e}"),
+            }
+            drain(&mut decoder);
+        }
+    }
+    decoder.flush().expect("flush");
+    drain(&mut decoder);
+    outputs
+}

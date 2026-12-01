@@ -2199,6 +2199,34 @@ impl Parser {
         Ok(self.active_spses.entry(key).or_insert(sps))
     }
 
+    /// The `seq_parameter_set_id` of a subset SPS (`nal_unit_type` 15), which
+    /// describes the views of an MVC stream (Annex H) or the layers of an SVC
+    /// one (Annex G) other than the base one: its `seq_parameter_set_data()` up
+    /// to the id, as far as decoding the base view reads it.
+    pub fn subset_sps_id(nalu: &Nalu) -> Result<u8, String> {
+        if nalu.header.type_ != NaluType::SubsetSps {
+            return Err(format!(
+                "Invalid NALU type, expected SubsetSps, got {:?}",
+                nalu.header.type_
+            ));
+        }
+        let mut r = BitReader::new(&nalu.as_ref()[nalu.header.len()..], true);
+        // profile_idc, the constraint_set flags with reserved_zero_2bits, level_idc
+        r.skip_bits(24)?;
+        r.read_ue_max(MAX_SPS_COUNT as u32 - 1)
+    }
+
+    /// The `seq_parameter_set_id` a PPS names, read before the SPS its other
+    /// fields are parsed with is looked up.
+    pub fn pps_sps_id(nalu: &Nalu) -> Result<u8, String> {
+        if nalu.header.type_ != NaluType::Pps {
+            return Err(format!("Invalid NALU type, expected Pps, got {:?}", nalu.header.type_));
+        }
+        let mut r = BitReader::new(&nalu.as_ref()[nalu.header.len()..], true);
+        r.read_ue_max::<u8>(MAX_PPS_COUNT as u32 - 1)?;
+        r.read_ue_max(MAX_SPS_COUNT as u32 - 1)
+    }
+
     pub fn parse_pps(&mut self, nalu: &Nalu) -> Result<&Pps, String> {
         if !matches!(nalu.header.type_, NaluType::Pps) {
             return Err(format!(
@@ -2510,6 +2538,11 @@ impl Parser {
     }
 
     pub fn parse_slice_header<'a>(&self, nalu: Nalu<'a>) -> Result<Slice<'a>, String> {
+        if nalu.header.type_ == NaluType::SliceExt {
+            // Its header follows a three-byte NAL unit header extension
+            // (7.3.1), and it codes a view other than the base one (Annex H).
+            return Err("An MVC slice extension (a non-base view's slice) is not parsed".into());
+        }
         if !matches!(
             nalu.header.type_,
             NaluType::Slice
@@ -2517,7 +2550,6 @@ impl Parser {
                 | NaluType::SliceDpb
                 | NaluType::SliceDpc
                 | NaluType::SliceIdr
-                | NaluType::SliceExt
         ) {
             return Err(format!("Invalid NALU type: {:?} is not a slice NALU", nalu.header.type_));
         }
@@ -2615,10 +2647,6 @@ impl Parser {
             return Err("Broken Data".into());
         }
 
-        if let NaluType::SliceExt = nalu.header.type_ {
-            return Err("Stream contain unsupported/unimplemented NALs".into());
-        }
-
         Parser::parse_ref_pic_list_modifications(&mut r, &mut header)?;
 
         if (pps.weighted_pred_flag && (header.slice_type.is_p() || header.slice_type.is_sp()))
@@ -2690,11 +2718,6 @@ impl Header for NaluHeader {
         let _ = cursor.seek(SeekFrom::Current(-1 * byte_buf.len() as i64));
 
         let type_ = NaluType::try_from(byte & 0x1f)?;
-
-        if let NaluType::SliceExt = type_ {
-            return Err("Stream contain unsupported/unimplemented NALs".into());
-        }
-
         let ref_idc = (byte & 0x60) >> 5;
         let idr_pic_flag = matches!(type_, NaluType::SliceIdr);
 

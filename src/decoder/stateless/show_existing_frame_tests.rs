@@ -6,12 +6,13 @@
 //! timestamp of the unit that shows it. A VP9 superframe short of output buffers
 //! asks only for its coded frames' pictures, whatever show-existing frames it holds.
 //!
-//! The decoders run on real streams over a host-only backend that decodes nothing:
-//! it numbers the pictures it is asked to decode, records the timestamp each was
-//! decoded under, and hands out handles that say which picture they show. So every
-//! output can be checked for its timestamp (the unit's that shows it, one output per
-//! unit) and for its picture (a show-existing output shows the picture the named
-//! reference slot holds, sharing it with the handle that decoded it).
+//! The decoders run on real streams over the host-only backend (`host_backend`),
+//! which decodes nothing: it numbers the pictures it is asked to decode, records
+//! the timestamp each was decoded under, and hands out handles that say which
+//! picture they show. So every output can be checked for its timestamp (the
+//! unit's that shows it, one output per unit) and for its picture (a
+//! show-existing output shows the picture the named reference slot holds, sharing
+//! it with the handle that decoded it).
 //!
 //! Streams:
 //! - `vp90-2-10-show-existing-frame.vp9.ivf` and `...-frame2.vp9.ivf`, libvpx's
@@ -25,9 +26,7 @@
 //! - Superframes of the first VP9 vector's key frame and one-byte show-existing
 //!   frames, built here.
 
-use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use crate::bitstream_utils::IvfIterator;
 use crate::codec::av1::parser::FrameHeaderObu;
@@ -40,192 +39,24 @@ use crate::codec::vp9::parser::MAX_SEGMENTS;
 use crate::codec::vp9::parser::NUM_REF_FRAMES as VP9_NUM_REF_FRAMES;
 use crate::decoder::stateless::av1::Av1;
 use crate::decoder::stateless::av1::StatelessAV1DecoderBackend;
+use crate::decoder::stateless::host_backend::decode_units;
+use crate::decoder::stateless::host_backend::HostBackend;
+use crate::decoder::stateless::host_backend::HostFrame;
+use crate::decoder::stateless::host_backend::HostHandle;
+use crate::decoder::stateless::host_backend::PendingPicture;
 use crate::decoder::stateless::vp9::StatelessVp9DecoderBackend;
 use crate::decoder::stateless::vp9::Vp9;
 use crate::decoder::stateless::DecodeError;
-use crate::decoder::stateless::NewPictureError;
 use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::StatelessBackendResult;
-use crate::decoder::stateless::StatelessCodec;
 use crate::decoder::stateless::StatelessDecoder;
-use crate::decoder::stateless::StatelessDecoderBackend;
 use crate::decoder::stateless::StatelessDecoderBackendPicture;
 use crate::decoder::stateless::StatelessVideoDecoder;
 use crate::decoder::BlockingMode;
-use crate::decoder::DecodedHandle;
-use crate::decoder::DecoderEvent;
-use crate::decoder::StreamInfo;
-use crate::video_frame::ReadMapping;
-use crate::video_frame::VideoFrame;
-use crate::video_frame::WriteMapping;
-use crate::DecodedFormat;
-use crate::Fourcc;
-use crate::Resolution;
 
-/// A frame with no memory: the backend below decodes nothing into it.
-#[derive(Debug)]
-struct HostFrame;
-
-impl VideoFrame for HostFrame {
-    #[cfg(feature = "v4l2")]
-    type NativeHandle = v4l2r::memory::MmapHandle;
-
-    #[cfg(feature = "vaapi")]
-    type MemDescriptor = ();
-    #[cfg(feature = "vaapi")]
-    type NativeHandle = libva::Surface<()>;
-
-    fn fourcc(&self) -> Fourcc {
-        Fourcc::from(b"NV12")
-    }
-
-    fn resolution(&self) -> Resolution {
-        Resolution { width: 0, height: 0 }
-    }
-
-    fn get_plane_size(&self) -> Vec<usize> {
-        unreachable!("the host backend maps no frame")
-    }
-
-    fn get_plane_pitch(&self) -> Vec<usize> {
-        unreachable!("the host backend maps no frame")
-    }
-
-    fn map<'a>(&'a self) -> Result<Box<dyn ReadMapping<'a> + 'a>, String> {
-        unreachable!("the host backend maps no frame")
-    }
-
-    fn map_mut<'a>(&'a mut self) -> Result<Box<dyn WriteMapping<'a> + 'a>, String> {
-        unreachable!("the host backend maps no frame")
-    }
-
-    #[cfg(feature = "v4l2")]
-    fn fill_v4l2_plane(&self, _index: usize, _plane: &mut v4l2r::bindings::v4l2_plane) {
-        unreachable!("the host backend queues no V4L2 buffer")
-    }
-
-    #[cfg(feature = "v4l2")]
-    fn process_dqbuf(
-        &mut self,
-        _device: Arc<v4l2r::device::Device>,
-        _format: &v4l2r::Format,
-        _buf: &v4l2r::ioctl::V4l2Buffer,
-    ) {
-        unreachable!("the host backend queues no V4L2 buffer")
-    }
-
-    #[cfg(feature = "vaapi")]
-    fn to_native_handle(
-        &self,
-        _display: &Rc<libva::Display>,
-    ) -> Result<Self::NativeHandle, String> {
-        unreachable!("the host backend creates no VA surface")
-    }
-}
-
-/// A picture the host backend was asked to decode: its decode order and the
-/// timestamp it was decoded under.
-#[derive(Debug)]
-struct HostPicture {
-    index: usize,
-    decoded_at: u64,
-    frame: Arc<HostFrame>,
-}
-
-#[derive(Clone, Debug)]
-struct HostHandle {
-    picture: Rc<HostPicture>,
-    timestamp: u64,
-}
-
-impl DecodedHandle for HostHandle {
-    type Frame = HostFrame;
-
-    fn video_frame(&self) -> Arc<HostFrame> {
-        Arc::clone(&self.picture.frame)
-    }
-
-    fn timestamp(&self) -> u64 {
-        self.timestamp
-    }
-
-    fn coded_resolution(&self) -> Resolution {
-        Resolution { width: 0, height: 0 }
-    }
-
-    fn display_resolution(&self) -> Resolution {
-        Resolution { width: 0, height: 0 }
-    }
-
-    fn is_ready(&self) -> bool {
-        true
-    }
-
-    fn sync(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
-
-/// The picture being decoded: its timestamp and the frame `alloc_cb` gave it.
-struct PendingPicture {
-    timestamp: u64,
-    frame: HostFrame,
-}
-
-#[derive(Default)]
-struct HostBackend {
-    stream_info: Option<StreamInfo>,
-    decoded: Cell<usize>,
-}
-
-impl HostBackend {
-    fn negotiate(&mut self, width: u32, height: u32) {
-        let resolution = Resolution { width, height };
-        self.stream_info = Some(StreamInfo {
-            format: DecodedFormat::NV12,
-            coded_resolution: resolution,
-            display_resolution: resolution,
-            min_num_frames: VP9_NUM_REF_FRAMES.max(AV1_NUM_REF_FRAMES),
-        });
-    }
-
-    fn pending_picture(
-        timestamp: u64,
-        alloc_cb: &mut dyn FnMut() -> Option<HostFrame>,
-    ) -> NewPictureResult<PendingPicture> {
-        let frame = alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?;
-        Ok(PendingPicture { timestamp, frame })
-    }
-
-    fn submit(&self, picture: PendingPicture) -> HostHandle {
-        let index = self.decoded.get();
-        self.decoded.set(index + 1);
-        HostHandle {
-            picture: Rc::new(HostPicture {
-                index,
-                decoded_at: picture.timestamp,
-                frame: Arc::new(picture.frame),
-            }),
-            timestamp: picture.timestamp,
-        }
-    }
-}
-
-impl StatelessDecoderBackend for HostBackend {
-    type Handle = HostHandle;
-
-    fn stream_info(&self) -> Option<&StreamInfo> {
-        self.stream_info.as_ref()
-    }
-
-    fn reset_backend(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    fn duplicate_handle(&self, handle: &HostHandle, timestamp: u64) -> HostHandle {
-        HostHandle { picture: Rc::clone(&handle.picture), timestamp }
-    }
-}
+/// The pictures a VP9 or AV1 sequence holds at most: its reference slots.
+const MIN_NUM_FRAMES: usize =
+    if VP9_NUM_REF_FRAMES > AV1_NUM_REF_FRAMES { VP9_NUM_REF_FRAMES } else { AV1_NUM_REF_FRAMES };
 
 impl StatelessDecoderBackendPicture<Vp9> for HostBackend {
     type Picture = PendingPicture;
@@ -233,7 +64,7 @@ impl StatelessDecoderBackendPicture<Vp9> for HostBackend {
 
 impl StatelessVp9DecoderBackend for HostBackend {
     fn new_sequence(&mut self, header: &Vp9Header) -> StatelessBackendResult<()> {
-        self.negotiate(header.width, header.height);
+        self.negotiate(header.width, header.height, MIN_NUM_FRAMES);
         Ok(())
     }
 
@@ -263,7 +94,7 @@ impl StatelessDecoderBackendPicture<Av1> for HostBackend {
 
 impl StatelessAV1DecoderBackend for HostBackend {
     fn change_stream_info(&mut self, stream_info: &Av1StreamInfo) -> StatelessBackendResult<()> {
-        self.negotiate(stream_info.render_width, stream_info.render_height);
+        self.negotiate(stream_info.render_width, stream_info.render_height, MIN_NUM_FRAMES);
         Ok(())
     }
 
@@ -297,43 +128,6 @@ impl StatelessAV1DecoderBackend for HostBackend {
     fn submit_picture(&mut self, picture: PendingPicture) -> StatelessBackendResult<HostHandle> {
         Ok(self.submit(picture))
     }
-}
-
-/// Decode `units` in order, unit `i` under timestamp `i`, and return every output
-/// in output order.
-fn decode_units<C>(units: &[Vec<u8>]) -> Vec<HostHandle>
-where
-    C: StatelessCodec,
-    C::DecoderState<HostHandle, PendingPicture>: Default,
-    HostBackend: StatelessDecoderBackendPicture<C, Picture = PendingPicture>,
-    StatelessDecoder<C, HostBackend>: StatelessVideoDecoder<Handle = HostHandle>,
-{
-    let mut decoder =
-        StatelessDecoder::<C, HostBackend>::new(HostBackend::default(), BlockingMode::Blocking)
-            .expect("a decoder on the host backend");
-    let mut outputs = Vec::new();
-    let mut drain = |decoder: &mut StatelessDecoder<C, HostBackend>| {
-        while let Some(event) = decoder.next_event() {
-            match event {
-                DecoderEvent::FrameReady(handle) => outputs.push(handle),
-                DecoderEvent::FormatChanged => (),
-            }
-        }
-    };
-    for (timestamp, unit) in units.iter().enumerate() {
-        let mut consumed = 0;
-        while consumed < unit.len() {
-            match decoder.decode(timestamp as u64, &unit[consumed..], &mut || Some(HostFrame)) {
-                Ok(n) => consumed += n,
-                Err(DecodeError::CheckEvents) => (),
-                Err(e) => panic!("unit {timestamp}: {e}"),
-            }
-            drain(&mut decoder);
-        }
-    }
-    decoder.flush().expect("flush");
-    drain(&mut decoder);
-    outputs
 }
 
 fn ivf_units(stream: &[u8]) -> Vec<Vec<u8>> {

@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #[cfg(test)]
+mod mvc_tests;
+#[cfg(test)]
 mod negotiation_tests;
 #[cfg(feature = "v4l2")]
 mod v4l2;
@@ -289,6 +291,11 @@ pub struct H264DecoderState<H: DecodedHandle, P> {
     /// The picture currently being decoded. We need to preserve it between calls to `decode`
     /// because multiple slices will be processed in different calls to `decode`.
     current_pic: Option<CurrentPicState<P>>,
+
+    /// The `seq_parameter_set_id` of every subset SPS seen, as bit `id`: the
+    /// sequences of the views (or layers) beside the base one, which name the
+    /// PPSs of those views apart from the base view's.
+    subset_spses: u32,
 }
 
 impl<H, P> Default for H264DecoderState<H, P>
@@ -304,6 +311,7 @@ where
             prev_pic_info: Default::default(),
             max_long_term_frame_idx: Default::default(),
             current_pic: None,
+            subset_spses: 0,
         }
     }
 }
@@ -1231,17 +1239,30 @@ where
                     .map_err(|err| DecodeError::ParseFrameError(err))?;
             }
             NaluType::Pps => {
-                self.codec
-                    .parser
-                    .parse_pps(&nalu)
-                    .map_err(|err| DecodeError::ParseFrameError(err))?;
+                let sps_id = Parser::pps_sps_id(&nalu).map_err(DecodeError::ParseFrameError)?;
+                if self.codec.parser.get_sps(sps_id).is_none()
+                    && self.codec.subset_spses & (1 << sps_id) != 0
+                {
+                    // A PPS of a view other than the base one: it names a subset
+                    // SPS, and no SPS of that id has come.
+                    debug!("Skipping the PPS of a non-base view (subset SPS {})", sps_id);
+                } else {
+                    self.codec.parser.parse_pps(&nalu).map_err(DecodeError::ParseFrameError)?;
+                }
             }
+            NaluType::SubsetSps => {
+                let sps_id = Parser::subset_sps_id(&nalu).map_err(DecodeError::ParseFrameError)?;
+                self.codec.subset_spses |= 1 << sps_id;
+            }
+            // A slice extension (type 20) codes a view other than the base one:
+            // the decoder decodes the base view and skips it, with the prefix
+            // NAL units (14) of the base view's slices, below, as FFmpeg's H.264
+            // decoder skips all three. Its slices are those of types 1 to 5.
             NaluType::Slice
             | NaluType::SliceDpa
             | NaluType::SliceDpb
             | NaluType::SliceDpc
-            | NaluType::SliceIdr
-            | NaluType::SliceExt => {
+            | NaluType::SliceIdr => {
                 let slice = self
                     .codec
                     .parser
@@ -1344,7 +1365,7 @@ where
             // Process parameter sets, but skip input until we get information
             // from the stream.
             DecodingState::AwaitingStreamInfo | DecodingState::Reset => {
-                if matches!(nalu.header.type_, NaluType::Pps) {
+                if matches!(nalu.header.type_, NaluType::Pps | NaluType::SubsetSps) {
                     self.process_nalu(timestamp, nalu, alloc_cb)?;
                 }
             }
