@@ -187,6 +187,12 @@ pub enum EncodeError {
     Unsupported,
     InvalidInternalState,
     InvalidTunings(InvalidRateControlError),
+    /// The backend refused to import the input frame
+    /// ([`StatelessEncoderBackendImport::import_picture`]): the frame never
+    /// reached the predictor, which is as it was before the call.
+    ///
+    /// [`StatelessEncoderBackendImport::import_picture`]: stateless::StatelessEncoderBackendImport::import_picture
+    ImportFailed(StatelessBackendError),
     StatelessBackendError(StatelessBackendError),
     StatefulBackendError(StatefulBackendError),
     H264SynthesizerError(H264SynthesizerError),
@@ -202,6 +208,7 @@ impl fmt::Display for EncodeError {
                 write!(f, "invalid internal state. This is likely a bug.")
             }
             EncodeError::InvalidTunings(x) => write!(f, "invalid tunings: {}", x),
+            EncodeError::ImportFailed(x) => write!(f, "importing the input frame: {}", x),
             EncodeError::StatelessBackendError(x) => write!(f, "{}", x.to_string()),
             EncodeError::StatefulBackendError(x) => write!(f, "{}", x.to_string()),
             EncodeError::H264SynthesizerError(x) => write!(f, "{}", x.to_string()),

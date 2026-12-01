@@ -25,6 +25,9 @@ pub mod h265;
 pub(crate) mod predictor;
 pub mod vp9;
 
+#[cfg(test)]
+mod import_tests;
+
 #[derive(Error, Debug)]
 pub enum StatelessBackendError {
     #[error("unsupported profile")]
@@ -373,8 +376,11 @@ where
     fn encode(&mut self, metadata: FrameMetadata, handle: Handle) -> EncodeResult<()> {
         log::trace!("encode: timestamp={} layout={:?}", metadata.timestamp, metadata.layout);
 
-        // Import `handle` to backends representation
-        let backend_pic = self.backend.import_picture(&metadata, handle)?;
+        // Import `handle` to backends representation. A refusal is the import's,
+        // apart from a refusal of the frame's coding below: the predictor has not
+        // seen the frame, so nothing it holds has changed.
+        let backend_pic =
+            self.backend.import_picture(&metadata, handle).map_err(EncodeError::ImportFailed)?;
 
         // Increase the number of frames that predictor holds, before handing one to it
         self.predictor_frame_count += 1;
