@@ -538,6 +538,70 @@ where
     }
 }
 
+/// One segment of a mapped coded buffer, as [`append_coded_segments`] reads it.
+pub(crate) struct CodedSegment<'a> {
+    pub(crate) status: u32,
+    pub(crate) bit_offset: u32,
+    pub(crate) buf: &'a [u8],
+}
+
+/// The driver's segment statuses that mean the coded buffer does not hold the
+/// whole frame.
+const OVERFLOW_MASK: u32 = libva::VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK
+    | libva::VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW
+    | libva::VA_CODED_BUF_STATUS_BAD_BITSTREAM;
+
+/// The frame's bitstream: `bitstream` (what the backend wrote ahead of the
+/// driver's output: an AV1 frame's temporal delimiter, sequence and frame
+/// headers, an H.264 frame's in-band parameter sets without packed headers),
+/// then every segment the driver wrote.
+///
+/// A driver-reported overflow/corruption in a segment's status means the output
+/// does not hold the whole frame: a real error instead of a truncated,
+/// undecodable access unit. `new_coded_buffer` sizes the buffer so this is
+/// effectively unreachable for realistic content; this is the
+/// belt-and-suspenders guard on the sharp edge (a low-QP high-resolution IDR).
+///
+/// A driver that wrote no byte for the frame failed it too. Every frame codes
+/// at least its slice or tile data, and none is skipped (`DISABLE_FRAME_SKIP`,
+/// [`tunings_to_libva_rc`], for every codec), but a driver can report a frame
+/// its engine failed only as an empty coded buffer, with no segment status and
+/// no VA error: radeonsi does so for a VCN job that left no bitstream
+/// (`radeon_enc_get_feedback`). Passed on, that frame would be an empty sample,
+/// or the backend's own headers alone, and every frame after it would predict
+/// from a reference the engine never wrote. The count is of the driver's bytes:
+/// the backend's own bytes ahead of them are no coded picture.
+pub(crate) fn append_coded_segments<'a>(
+    mut bitstream: Vec<u8>,
+    segments: impl IntoIterator<Item = CodedSegment<'a>>,
+) -> StatelessBackendResult<Vec<u8>> {
+    let mut driver_bytes = 0usize;
+    for segment in segments {
+        if segment.status & OVERFLOW_MASK != 0 {
+            return Err(StatelessBackendError::Other(anyhow!(
+                "vaapi encode: coded buffer overflow/corruption (VACodedBufferSegment status \
+                 {:#x}) — the encoded frame did not fit the coded output buffer or is corrupt",
+                segment.status
+            )));
+        }
+        // TODO: Handle flags?
+        // NOTE: on flags: 0-7 bits are average QP value
+        if segment.bit_offset > 0 {
+            log::warn!("unsupported bit_offset != 0 (yet)");
+        }
+        driver_bytes += segment.buf.len();
+        bitstream.extend_from_slice(segment.buf);
+    }
+    if driver_bytes == 0 {
+        return Err(StatelessBackendError::Other(anyhow!(
+            "vaapi encode: the driver coded no bytes for this frame (an empty coded buffer with no VA \
+             error, behind {} bytes of the backend's own) — the encode failed in the driver or the engine",
+            bitstream.len()
+        )));
+    }
+    Ok(bitstream)
+}
+
 impl<M, H> BackendPromise for CodedOutputPromise<M, H>
 where
     M: SurfaceMemoryDescriptor,
@@ -556,35 +620,14 @@ where
 
         // Map coded buffer and collect bitstream
         let coded = MappedCodedBuffer::new(&self.coded_buf)?;
-        let mut bitstream = self.coded_output;
-
-        // A driver-reported overflow/corruption in the coded segment status means
-        // the output does not hold the whole frame — surface it as a real error
-        // instead of silently appending a truncated, undecodable access unit.
-        // `new_coded_buffer` sizes the buffer so this is effectively unreachable
-        // for realistic content; this is the belt-and-suspenders guard on the
-        // sharp edge (a low-QP high-resolution IDR).
-        const OVERFLOW_MASK: u32 = libva::VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK
-            | libva::VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW
-            | libva::VA_CODED_BUF_STATUS_BAD_BITSTREAM;
-
-        for segment in coded.segments() {
-            if segment.status & OVERFLOW_MASK != 0 {
-                return Err(StatelessBackendError::Other(anyhow!(
-                    "vaapi encode: coded buffer overflow/corruption (VACodedBufferSegment status \
-                     {:#x}) — the encoded frame did not fit the coded output buffer or is corrupt",
-                    segment.status
-                )));
-            }
-            // TODO: Handle flags?
-            // NOTE: on flags: 0-7 bits are average QP value
-            if segment.bit_offset > 0 {
-                log::warn!("unsupported bit_offset != 0 (yet)");
-            }
-            bitstream.extend(segment.buf)
-        }
-
-        Ok(bitstream)
+        append_coded_segments(
+            self.coded_output,
+            coded.segments().iter().map(|segment| CodedSegment {
+                status: segment.status,
+                bit_offset: segment.bit_offset,
+                buf: segment.buf,
+            }),
+        )
     }
 
     fn is_ready(&self) -> bool {
@@ -599,6 +642,10 @@ where
         }
     }
 }
+
+#[cfg(test)]
+#[path = "encoder_coded_segments_tests.rs"]
+mod coded_segments_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
