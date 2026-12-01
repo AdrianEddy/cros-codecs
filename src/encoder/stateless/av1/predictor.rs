@@ -342,11 +342,17 @@ impl<Picture, Reference> LowDelayAV1<Picture, Reference> {
 impl<Picture, Reference> LowDelayDelegate<Picture, Reference, BackendRequest<Picture, Reference>>
     for LowDelayAV1<Picture, Reference>
 {
+    /// A key frame, the first of the sequence or a `force_keyframe` one (`_idr` false), states
+    /// the sequence header ahead of its frame header, as libaom and FFmpeg's `vaapi_encode_av1`
+    /// write every key frame: a key frame is where a decoder starts, and an AV1 ISOBMFF sync
+    /// sample is one only with the sequence header in it (AV1-ISOBMFF §2.4). A forced key frame
+    /// without it decoded only after the stream's first, and after a first frame the backend
+    /// refused, the stream had no sequence header at all.
     fn request_keyframe(
         &mut self,
         input: Picture,
         input_meta: FrameMetadata,
-        idr: bool,
+        _idr: bool,
     ) -> EncodeResult<BackendRequest<Picture, Reference>> {
         log::trace!("Requested keyframe timestamp={}", input_meta.timestamp);
 
@@ -363,9 +369,7 @@ impl<Picture, Reference> LowDelayDelegate<Picture, Reference, BackendRequest<Pic
 
         // Output Temporal Delimiter, Sequence Header and Frame Header OBUs to bitstream
         Synthesizer::<'_, TemporalDelimiterObu, _>::synthesize(&temporal_delim, &mut coded_output)?;
-        if idr {
-            Synthesizer::<'_, SequenceHeaderObu, _>::synthesize(&sequence, &mut coded_output)?;
-        }
+        Synthesizer::<'_, SequenceHeaderObu, _>::synthesize(&sequence, &mut coded_output)?;
         Synthesizer::<'_, FrameHeaderObu, _>::synthesize(&frame, &sequence, &mut coded_output)?;
 
         let request = BackendRequest {

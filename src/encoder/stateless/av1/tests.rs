@@ -11,6 +11,9 @@
 //! predictor seeds `base_q_idx` with the midpoint of the allowed quality range
 //! instead of rejecting the request (which used to consume the input frame and
 //! desynchronize the encoder's `predictor_frame_count`).
+//!
+//! And the headers each frame's coded output opens with: every key frame, a
+//! forced one included, states the sequence header.
 
 use std::rc::Rc;
 
@@ -19,6 +22,7 @@ use crate::codec::av1::parser::ColorPrimaries;
 use crate::codec::av1::parser::FrameType;
 use crate::codec::av1::parser::MatrixCoefficients;
 use crate::codec::av1::parser::ObuAction;
+use crate::codec::av1::parser::ObuType;
 use crate::codec::av1::parser::ParsedObu;
 use crate::codec::av1::parser::Parser;
 use crate::codec::av1::parser::Profile;
@@ -317,4 +321,53 @@ fn sequence_header_level_derived_and_round_trips() {
     let parsed = round_trip(&req.sequence);
     assert_eq!(parsed.operating_points[0].seq_level_idx, 12);
     assert_eq!(parsed.operating_points[0].seq_tier, 1);
+}
+
+/// The OBU types of `temporal_unit`, a low-overhead temporal unit, in order.
+fn obu_types(temporal_unit: &[u8]) -> Vec<ObuType> {
+    let mut parser = Parser::default();
+    let (mut types, mut at) = (Vec::new(), 0);
+    while at < temporal_unit.len() {
+        match parser.read_obu(&temporal_unit[at..]).unwrap() {
+            ObuAction::Process(obu) => {
+                types.push(obu.header.obu_type);
+                at += obu.bytes_used;
+            }
+            ObuAction::Drop(_) => panic!("an OBU of the temporal unit was dropped"),
+        }
+    }
+    types
+}
+
+/// Every key frame states the sequence header ahead of its frame header, a
+/// `force_keyframe` one past the first frame too (the predictor asks for it with
+/// `idr` false): a key frame is where a decoder starts, and an AV1 ISOBMFF sync
+/// sample needs the sequence header in it. An interframe states none.
+#[test]
+fn every_keyframe_states_the_sequence_header() {
+    let key = [ObuType::TemporalDelimiter, ObuType::SequenceHeader, ObuType::FrameHeader];
+    let mut pred: LowDelayAV1<(), ()> = LowDelayAV1::new(config(BitDepth::Depth8, None), 1024);
+
+    let first = pred.new_frame((), frame_meta(0)).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(obu_types(&first[0].coded_output), key, "the first frame");
+
+    assert!(
+        pred.new_frame((), frame_meta(1)).unwrap().is_empty(),
+        "the second waits for a reference"
+    );
+    let inter = pred.reconstructed(()).unwrap();
+    assert_eq!(inter.len(), 1);
+    assert_eq!(inter[0].frame.frame_type, FrameType::InterFrame);
+    assert_eq!(
+        obu_types(&inter[0].coded_output),
+        [ObuType::TemporalDelimiter, ObuType::FrameHeader]
+    );
+    assert!(pred.reconstructed(()).unwrap().is_empty());
+
+    let forced =
+        pred.new_frame((), FrameMetadata { force_keyframe: true, ..frame_meta(2) }).unwrap();
+    assert_eq!(forced.len(), 1);
+    assert_eq!(forced[0].frame.frame_type, FrameType::KeyFrame);
+    assert_eq!(obu_types(&forced[0].coded_output), key, "a forced key frame");
 }
