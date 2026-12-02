@@ -124,6 +124,8 @@ impl From<Resolution> for (u32, u32) {
     }
 }
 
+/// A rectangle of a picture: its first (top-left) sample at (`x`, `y`), `width`
+/// by `height` samples.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: u32,
@@ -132,9 +134,10 @@ pub struct Rect {
     pub height: u32,
 }
 
+/// The rectangle's size.
 impl From<Rect> for Resolution {
     fn from(value: Rect) -> Self {
-        Self { width: value.width - value.x, height: value.height - value.y }
+        Self { width: value.width, height: value.height }
     }
 }
 

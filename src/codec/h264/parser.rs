@@ -49,6 +49,8 @@ pub struct Point<T> {
     pub y: T,
 }
 
+/// A rectangle of samples: `min` is its first (top-left) sample and `max` one
+/// past its last (its exclusive far corner), so its size is `max - min`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rect<T> {
     pub min: Point<T>,
@@ -882,6 +884,9 @@ impl Sps {
         1 << (self.log2_max_pic_order_cnt_lsb_minus4 + 4)
     }
 
+    /// The cropping rectangle (7.4.2.1.1) in the frame's luma samples: `min` is
+    /// the window's first luma sample and `max` one past its last; the whole
+    /// coded frame when the SPS crops nothing.
     pub fn visible_rectangle(&self) -> Rect<u32> {
         if !self.frame_cropping_flag {
             return Rect {
@@ -899,10 +904,7 @@ impl Sps {
 
         Rect {
             min: Point { x: crop_left, y: crop_top },
-            max: Point {
-                x: self.width() - crop_left - crop_right,
-                y: self.height() - crop_top - crop_bottom,
-            },
+            max: Point { x: self.width() - crop_right, y: self.height() - crop_bottom },
         }
     }
 
@@ -2165,21 +2167,24 @@ impl Parser {
             sps.frame_crop_top_offset = r.read_ue()?;
             sps.frame_crop_bottom_offset = r.read_ue()?;
 
-            // Validate that cropping info is valid.
+            // Validate that cropping info is valid: the window keeps at least one
+            // crop unit of the frame each way (7.4.2.1.1: frame_crop_left_offset
+            // is at most PicWidthInSamplesL / CropUnitX - (frame_crop_right_offset
+            // + 1), frame_crop_top_offset likewise).
             let (crop_unit_x, crop_unit_y) = sps.crop_unit_x_y();
 
             let _ = sps
                 .frame_crop_left_offset
                 .checked_add(sps.frame_crop_right_offset)
                 .and_then(|r| r.checked_mul(crop_unit_x))
-                .and_then(|r| sps.width().checked_sub(r))
+                .filter(|&r| r < sps.width())
                 .ok_or::<String>("Invalid frame crop width".into())?;
 
             let _ = sps
                 .frame_crop_top_offset
                 .checked_add(sps.frame_crop_bottom_offset)
                 .and_then(|r| r.checked_mul(crop_unit_y))
-                .and_then(|r| sps.height().checked_sub(r))
+                .filter(|&r| r < sps.height())
                 .ok_or::<String>("invalid frame crop height".into())?;
         }
 
@@ -2736,6 +2741,10 @@ impl Header for NaluHeader {
 #[cfg(test)]
 #[path = "nalu_type_tests.rs"]
 mod nalu_type_tests;
+
+#[cfg(test)]
+#[path = "visible_rectangle_tests.rs"]
+mod visible_rectangle_tests;
 
 #[cfg(test)]
 mod tests {

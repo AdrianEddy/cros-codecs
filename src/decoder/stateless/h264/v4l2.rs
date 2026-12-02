@@ -57,7 +57,12 @@ impl V4l2StreamInfo for &Rc<Sps> {
     fn visible_rect(&self) -> Rect {
         let rect = self.visible_rectangle();
 
-        Rect { x: rect.min.x, y: rect.min.y, width: rect.max.x, height: rect.max.y }
+        Rect {
+            x: rect.min.x,
+            y: rect.min.y,
+            width: rect.max.x - rect.min.x,
+            height: rect.max.y - rect.min.y,
+        }
     }
 }
 

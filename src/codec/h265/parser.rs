@@ -1037,6 +1037,20 @@ impl Sps {
         self.pic_height_in_luma_samples
     }
 
+    /// `SubWidthC` and `SubHeightC` (Table 6-1), the units of the conformance
+    /// window's offsets: 1 each for a monochrome picture and for separate colour
+    /// planes.
+    fn sub_width_height_c(&self) -> (u32, u32) {
+        match self.chroma_array_type {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        }
+    }
+
+    /// The conformance cropping window (7.4.3.2.1) in luma samples: `min` is
+    /// the window's first luma sample and `max` one past its last; the whole
+    /// coded picture when the SPS states no window.
     pub fn visible_rectangle(&self) -> Rect<u32> {
         // From the specification:
         // NOTE 3 – The conformance cropping window offset parameters are
@@ -1048,11 +1062,7 @@ impl Sps {
                 max: Point { x: u32::from(self.width()), y: u32::from(self.height()) },
             };
         }
-        const SUB_HEIGHT_C: [u32; 5] = [1, 2, 1, 1, 1];
-        const SUB_WIDTH_C: [u32; 5] = [1, 2, 2, 1, 1];
-
-        let crop_unit_y = SUB_HEIGHT_C[usize::from(self.chroma_array_type)];
-        let crop_unit_x = SUB_WIDTH_C[usize::from(self.chroma_array_type)];
+        let (crop_unit_x, crop_unit_y) = self.sub_width_height_c();
         let crop_left = crop_unit_x * self.conf_win_left_offset;
         let crop_right = crop_unit_x * self.conf_win_right_offset;
         let crop_top = crop_unit_y * self.conf_win_top_offset;
@@ -1061,8 +1071,8 @@ impl Sps {
         Rect {
             min: Point { x: crop_left, y: crop_top },
             max: Point {
-                x: u32::from(self.width()) - crop_left - crop_right,
-                y: u32::from(self.height()) - crop_top - crop_bottom,
+                x: u32::from(self.width()) - crop_right,
+                y: u32::from(self.height()) - crop_bottom,
             },
         }
     }
@@ -3208,6 +3218,41 @@ impl Parser {
             sps.conf_win_right_offset = r.read_ue()?;
             sps.conf_win_top_offset = r.read_ue()?;
             sps.conf_win_bottom_offset = r.read_ue()?;
+
+            // 7.4.3.2.1: SubWidthC * (conf_win_left_offset + conf_win_right_offset)
+            // shall be less than pic_width_in_luma_samples, and SubHeightC *
+            // (conf_win_top_offset + conf_win_bottom_offset) less than
+            // pic_height_in_luma_samples: the window keeps at least one sample of
+            // the picture each way.
+            let (sub_width_c, sub_height_c) = sps.sub_width_height_c();
+
+            let _ = sps
+                .conf_win_left_offset
+                .checked_add(sps.conf_win_right_offset)
+                .and_then(|r| r.checked_mul(sub_width_c))
+                .filter(|&r| r < u32::from(sps.pic_width_in_luma_samples))
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid conformance window: offsets {} + {} leave nothing of width {}",
+                        sps.conf_win_left_offset,
+                        sps.conf_win_right_offset,
+                        sps.pic_width_in_luma_samples
+                    )
+                })?;
+
+            let _ = sps
+                .conf_win_top_offset
+                .checked_add(sps.conf_win_bottom_offset)
+                .and_then(|r| r.checked_mul(sub_height_c))
+                .filter(|&r| r < u32::from(sps.pic_height_in_luma_samples))
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid conformance window: offsets {} + {} leave nothing of height {}",
+                        sps.conf_win_top_offset,
+                        sps.conf_win_bottom_offset,
+                        sps.pic_height_in_luma_samples
+                    )
+                })?;
         }
 
         sps.bit_depth_luma_minus8 = r.read_ue_max(6)?;
@@ -4247,6 +4292,10 @@ mod nalu_type_tests;
 #[cfg(test)]
 #[path = "level_tests.rs"]
 mod level_tests;
+
+#[cfg(test)]
+#[path = "visible_rectangle_tests.rs"]
+mod visible_rectangle_tests;
 
 #[cfg(test)]
 mod tests {

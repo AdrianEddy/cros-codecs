@@ -484,3 +484,6 @@ mod host_backend;
 
 #[cfg(test)]
 mod show_existing_frame_tests;
+
+#[cfg(all(test, any(feature = "vaapi", feature = "v4l2")))]
+mod visible_rect_tests;
