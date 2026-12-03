@@ -11,9 +11,11 @@
 //! - **Coding-block sizes**: whatever the backend's
 //!   [`BlockSizes`](crate::encoder::h265::BlockSizes) says its hardware supports —
 //!   the CTB, the min CU the coded dimensions are padded to, and the transform
-//!   block range all come from `config.block_sizes`, and only the
-//!   transform-hierarchy depth ([`TRANSFORM_HIERARCHY_DEPTH`]) is the predictor's
-//!   own choice. Backends without a block-size query pass
+//!   block range all come from `config.block_sizes`, and the transform hierarchy
+//!   the SPS admits is the whole one that geometry allows
+//!   ([`BlockSizes::max_transform_hierarchy_depth`](crate::encoder::h265::BlockSizes::max_transform_hierarchy_depth)):
+//!   a bound on the encoder's transform trees, never a choice made for it.
+//!   Backends without a block-size query pass
 //!   [`BlockSizes::CONSERVATIVE`](crate::encoder::h265::BlockSizes::CONSERVATIVE).
 //! - **`dec_pic_buf_mgr`**: `sps_max_dec_pic_buffering_minus1 == 1` (current + one
 //!   reference), `max_num_reorder_pics == 0` (LowDelay, no reordering).
@@ -58,13 +60,6 @@ use crate::encoder::Tunings;
 /// config layer never requests).
 pub(crate) const MIN_QP: u8 = 1;
 pub(crate) const MAX_QP: u8 = 51;
-
-/// `max_transform_hierarchy_depth_{inter,intra}`: two levels of residual quad-tree
-/// split below the CU — the one block-size decision that is the predictor's rather
-/// than the backend's. It is emitted clamped to `CtbLog2SizeY - MinTbLog2SizeY`
-/// (`BlockSizes::max_transform_hierarchy_depth`), which every geometry `from_caps`
-/// can build already admits, so the clamp bites only if this value is ever raised.
-const TRANSFORM_HIERARCHY_DEPTH: u8 = 2;
 
 /// `(SubWidthC, SubHeightC)` for a `chroma_format_idc`:
 /// 4:2:0 → (2, 2); 4:2:2 → (2, 1). Monochrome/4:4:4 are never emitted.
@@ -182,8 +177,22 @@ pub(crate) fn build_parameter_sets(
 
     let conformance_window_flag = coded_w != width || coded_h != height;
 
-    let transform_hierarchy_depth =
-        TRANSFORM_HIERARCHY_DEPTH.min(blocks.max_transform_hierarchy_depth());
+    // `max_transform_hierarchy_depth_{inter,intra}`: the whole hierarchy the
+    // geometry admits, `CtbLog2SizeY - MinTbLog2SizeY` (7.4.3.2.1), as FFmpeg's
+    // Vulkan HEVC encoder states it (`av_log2(max_ctb_size) -
+    // av_log2(min_tb_size)` on master; n9.0 states it for intra alone) and as
+    // Mesa's radeonsi writes it into each HEVC SPS it emits. FFmpeg's VA-API
+    // encoder states it only for a driver that reports no block sizes (3, at
+    // its fixed 32x32 CTB); for a VA or D3D12 driver that reports a depth
+    // limit, FFmpeg states that limit (Intel's iHD: 2). The SPS value bounds
+    // the transform trees the encoder codes, and the encoder, not the
+    // predictor, chooses them: a hardware encoder that splits deeper than a
+    // smaller bound codes `split_transform_flag`s the decoder does not parse,
+    // and from there the slice is garbage. NVIDIA's Vulkan Video HEVC encoder
+    // (driver 615.71.09, RTX 5060 Ti) does exactly that under depth 2 with a
+    // 16-sample min CU: its P pictures decode wrong from the first one coded at
+    // a QP below 26, and every picture decodes right at this depth.
+    let transform_hierarchy_depth = blocks.max_transform_hierarchy_depth();
 
     // An optional CICP colour description is carried in the VUI. Without one,
     // the VUI is omitted entirely.

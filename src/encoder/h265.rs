@@ -123,7 +123,10 @@ impl BlockSizes {
     }
 
     /// The largest `max_transform_hierarchy_depth_{inter,intra}` this geometry
-    /// admits: `CtbLog2SizeY - MinTbLog2SizeY` (7.4.3.2.1).
+    /// admits: `CtbLog2SizeY - MinTbLog2SizeY` (7.4.3.2.1), the depth at which a
+    /// CTB-sized coding unit's transform tree reaches the smallest transform. The
+    /// predictor's SPS states it, so the encoder's transform trees are bounded by
+    /// the geometry alone.
     pub fn max_transform_hierarchy_depth(&self) -> u8 {
         (self.ctb_log2() - self.min_tb_size.ilog2()) as u8
     }

@@ -253,8 +253,13 @@ fn block_sizes_from_caps_picks_16x16_min_cu_from_ctb_32_up() {
         assert!(bs.min_cb_size() <= bs.ctb_size(), "MinCbLog2SizeY <= CtbLog2SizeY");
         assert!(bs.max_tb_log2() <= bs.ctb_log2().min(5), "MaxTbLog2SizeY <= Min(CtbLog2SizeY, 5)");
         assert!(bs.max_tb_size() >= bs.min_tb_size());
-        // ...and admits at least the two-level residual quad-tree the predictor codes.
-        assert!(bs.max_transform_hierarchy_depth() >= 2, "{caps:?} admits the coded depth");
+        // ...and its whole transform hierarchy, which the predictor states, takes a
+        // CTB-sized coding unit's transform tree down to the smallest transform.
+        assert_eq!(
+            bs.ctb_size() >> bs.max_transform_hierarchy_depth(),
+            bs.min_tb_size(),
+            "{caps:?}: the full hierarchy reaches the min TB from the CTB"
+        );
     }
 }
 
@@ -301,8 +306,9 @@ fn predictor_sps_codes_the_backend_block_sizes() {
     assert_eq!(parsed.log2_min_luma_transform_block_size_minus2, 0, "min TB 4");
     assert_eq!(parsed.log2_diff_max_min_luma_transform_block_size, 3, "max TB 32");
     assert_eq!(parsed.max_tb_log2_size_y, 5);
-    assert_eq!(parsed.max_transform_hierarchy_depth_inter, 2);
-    assert_eq!(parsed.max_transform_hierarchy_depth_intra, 2);
+    // The whole hierarchy the geometry admits: CtbLog2SizeY 5 - MinTbLog2SizeY 2.
+    assert_eq!(parsed.max_transform_hierarchy_depth_inter, 3, "the full inter transform hierarchy");
+    assert_eq!(parsed.max_transform_hierarchy_depth_intra, 3, "the full intra transform hierarchy");
 
     assert_eq!(parsed.pic_width_in_luma_samples, 1920);
     assert_eq!(parsed.pic_height_in_luma_samples, 1088, "padded up to MinCbSizeY 16");
@@ -328,6 +334,9 @@ fn predictor_sps_ctb_64_round_trips() {
     assert_eq!(parsed.log2_min_luma_coding_block_size_minus3, 1, "MinCbSizeY 16");
     assert_eq!(parsed.log2_diff_max_min_luma_coding_block_size, 2, "CtbSizeY 64");
     assert_eq!(parsed.ctb_size_y, 64);
+    // CtbLog2SizeY 6 - MinTbLog2SizeY 2.
+    assert_eq!(parsed.max_transform_hierarchy_depth_inter, 4, "the full inter transform hierarchy");
+    assert_eq!(parsed.max_transform_hierarchy_depth_intra, 4, "the full intra transform hierarchy");
     // The coded dimensions still pad to MinCbSizeY (16), not to the CTB.
     assert_eq!(parsed.pic_height_in_luma_samples, 1088);
     assert_eq!(parsed.pic_width_in_ctbs_y, 30, "1920 / 64");
@@ -352,6 +361,9 @@ fn predictor_sps_ctb_16_keeps_the_8x8_min_cu() {
     assert_eq!(parsed.log2_diff_max_min_luma_coding_block_size, 1, "CtbSizeY 16");
     assert_eq!(parsed.log2_diff_max_min_luma_transform_block_size, 2, "max TB clamped to the CTB");
     assert_eq!(parsed.max_tb_log2_size_y, 4);
+    // CtbLog2SizeY 4 - MinTbLog2SizeY 2.
+    assert_eq!(parsed.max_transform_hierarchy_depth_inter, 2, "the full inter transform hierarchy");
+    assert_eq!(parsed.max_transform_hierarchy_depth_intra, 2, "the full intra transform hierarchy");
     assert_eq!(parsed.pic_height_in_luma_samples, 1080);
     assert!(!parsed.conformance_window_flag);
 
