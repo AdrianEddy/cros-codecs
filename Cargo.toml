@@ -21,9 +21,10 @@ byteorder = { version = "1.4.3", optional = true }
 # reference, `ReusableImage`, and a video-processing pipeline's `Buffer` keeps
 # what its parameters point at until the pass is rendered (oxivideo's VA-API
 # downscale states an input region, which an earlier revision frees before the
-# driver reads it). Named here rather than patched in by each consumer, so every
-# build of this revision takes them.
-libva = { git = "https://github.com/AdrianEddy/cros-libva", rev = "17e4e2e82bab2c86ea891a913ca37892ff361a59", package = "cros-libva", optional = true }
+# driver reads it), and an HDR metadata record owns the metadata it points at.
+# Named here rather than patched in by each consumer, so every build of this
+# revision takes them.
+libva = { git = "https://github.com/AdrianEddy/cros-libva", rev = "8646a60ff1f8bd1e556098f02b1e2ab8a931714f", package = "cros-libva", optional = true }
 v4l2r = { version = "0.0.5", package = "v4l2r", optional = true }
 log = { version = "0", features = ["release_max_level_debug"] }
 thiserror = { version = "1.0.58", optional = true }
