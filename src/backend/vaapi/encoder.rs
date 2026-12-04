@@ -562,15 +562,18 @@ const OVERFLOW_MASK: u32 = libva::VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK
 /// effectively unreachable for realistic content; this is the
 /// belt-and-suspenders guard on the sharp edge (a low-QP high-resolution IDR).
 ///
-/// A driver that wrote no byte for the frame failed it too. Every frame codes
-/// at least its slice or tile data, and none is skipped (`DISABLE_FRAME_SKIP`,
+/// A driver that wrote no byte for the frame failed it too
+/// ([`StatelessBackendError::NoCodedBytes`]). Every frame codes at least its
+/// slice or tile data, and none is skipped (`DISABLE_FRAME_SKIP`,
 /// [`tunings_to_libva_rc`], for every codec), but a driver can report a frame
 /// its engine failed only as an empty coded buffer, with no segment status and
 /// no VA error: radeonsi does so for a VCN job that left no bitstream
 /// (`radeon_enc_get_feedback`). Passed on, that frame would be an empty sample,
 /// or the backend's own headers alone, and every frame after it would predict
 /// from a reference the engine never wrote. The count is of the driver's bytes:
-/// the backend's own bytes ahead of them are no coded picture.
+/// the backend's own bytes ahead of them are no coded picture. The failure is
+/// typed so that a client tells a frame the engine lost from a call that
+/// failed.
 pub(crate) fn append_coded_segments<'a>(
     mut bitstream: Vec<u8>,
     segments: impl IntoIterator<Item = CodedSegment<'a>>,
@@ -593,11 +596,7 @@ pub(crate) fn append_coded_segments<'a>(
         bitstream.extend_from_slice(segment.buf);
     }
     if driver_bytes == 0 {
-        return Err(StatelessBackendError::Other(anyhow!(
-            "vaapi encode: the driver coded no bytes for this frame (an empty coded buffer with no VA \
-             error, behind {} bytes of the backend's own) — the encode failed in the driver or the engine",
-            bitstream.len()
-        )));
+        return Err(StatelessBackendError::NoCodedBytes { backend_bytes: bitstream.len() });
     }
     Ok(bitstream)
 }

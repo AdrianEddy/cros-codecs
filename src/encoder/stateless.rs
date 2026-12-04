@@ -36,6 +36,19 @@ pub enum StatelessBackendError {
     UnsupportedFormat,
     #[error("not enough resources to proceed with the operation now")]
     OutOfResources,
+    /// The driver coded no byte for a frame: its output came back empty, with no error of the
+    /// driver's, behind the `backend_bytes` bytes the backend writes ahead of the driver's output
+    /// (an AV1 frame's temporal delimiter and headers, H.264's in-band parameter sets without
+    /// packed headers). No frame codes nothing (frame skipping is off for every codec), so the
+    /// encode failed in the driver or the engine: radeonsi reports a VCN job that left no
+    /// bitstream only this way. The frame is lost, and with it the reference the frames coded
+    /// after it predict from.
+    #[error(
+        "the driver coded no bytes for this frame (an empty coded buffer with no error of the \
+         driver's, behind {backend_bytes} bytes of the backend's own): the encode failed in the \
+         driver or the engine"
+    )]
+    NoCodedBytes { backend_bytes: usize },
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
