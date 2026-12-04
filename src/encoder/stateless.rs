@@ -27,6 +27,8 @@ pub mod vp9;
 
 #[cfg(test)]
 mod import_tests;
+#[cfg(test)]
+mod sync_fault_tests;
 
 #[derive(Error, Debug)]
 pub enum StatelessBackendError {
@@ -166,6 +168,11 @@ where
     pub(crate) fn is_empty(&self) -> bool {
         self.promises.is_empty()
     }
+
+    /// Returns the number of pending [`BackendPromise`]s.
+    pub(crate) fn len(&self) -> usize {
+        self.promises.len()
+    }
 }
 
 /// Predictor is responsible for yielding stream parameter sets and creating requests to backend.
@@ -265,6 +272,23 @@ type ReferencePromise<C, B> = <C as StatelessCodec<B>>::ReferencePromise;
 
 type BoxPredictor<C, B> = Box<dyn Predictor<Picture<C, B>, Reference<C, B>, Request<C, B>>>;
 
+/// Where a [`StatelessEncoder`] stands with the first fault it meets outside
+/// [`VideoEncoder::encode`]: a coded output whose sync fails, or a frame it cannot reconstruct,
+/// predict or submit. The fault ends the encoder, as the frames after it predict from what it
+/// lost, and is answered in output order: the outputs submitted before it, then the fault, once,
+/// then [`EncodeError::Ended`]. No output submitted after it is synced or answered.
+enum Run {
+    /// No fault met.
+    Running,
+    /// A fault met, answered once the `owed` oldest outputs still queued, those submitted before
+    /// it, are: none for a failed sync (the outputs ahead of it are synced already, and those after
+    /// it were coded from the frame it lost), every queued one for a failure to reconstruct,
+    /// predict or submit a frame.
+    Ending { fault: EncodeError, owed: usize },
+    /// The fault was answered.
+    Ended,
+}
+
 pub struct StatelessEncoder<Codec, Handle, Backend>
 where
     Backend: StatelessVideoEncoderBackend<Codec>,
@@ -281,6 +305,9 @@ where
 
     // predictor: Box<dyn Predictor<B::Picture, B::Reference>>,
     coded_queue: VecDeque<CodedBitstreamBuffer>,
+
+    /// Whether the encoder runs, or ends at a fault ([`Run`])
+    run: Run,
 
     /// Number of the currently held frames by the predictor
     predictor_frame_count: usize,
@@ -321,18 +348,61 @@ where
             predictor,
             predictor_frame_count: 0,
             coded_queue: Default::default(),
+            run: Run::Running,
             output_queue: OutputQueue::new(mode),
             recon_queue: OutputQueue::new(mode),
             _phantom: Default::default(),
         })
     }
 
-    fn poll_pending(&mut self, mode: BlockingMode) -> EncodeResult<()> {
-        // Poll the output queue once and then continue polling while new promise is submitted
-        while let Some(coded) = self.output_queue.poll(mode)? {
-            self.coded_queue.push_back(coded);
+    /// The number of the oldest queued outputs that are synced and answered: every one while the
+    /// encoder runs, those submitted before the fault once one ends it.
+    fn owed(&self) -> usize {
+        match self.run {
+            Run::Running => self.output_queue.len(),
+            Run::Ending { owed, .. } => owed,
+            Run::Ended => 0,
         }
+    }
 
+    /// Syncs up to `limit` of the outputs owed ([`Self::owed`]) into `coded_queue`, oldest first:
+    /// those ready, or each in turn where `mode` blocks. A sync that fails is the fault, ahead of
+    /// any met after the output it lost.
+    fn sync_outputs(&mut self, mode: BlockingMode, limit: usize) {
+        for _ in 0..self.owed().min(limit) {
+            match self.output_queue.poll(mode) {
+                Ok(Some(coded)) => {
+                    self.coded_queue.push_back(coded);
+                    if let Run::Ending { owed, .. } = &mut self.run {
+                        *owed -= 1;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    self.run = Run::Ending { fault: e.into(), owed: 0 };
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Syncs the outputs owed, then, while no fault has ended the encoder, hands the predictor the
+    /// reconstructed frames and submits the requests it makes for them.
+    fn poll_pending(&mut self, mode: BlockingMode) {
+        // Poll the output queue once and then continue polling while new promise is submitted
+        self.sync_outputs(mode, usize::MAX);
+
+        if let Run::Running = self.run {
+            if let Err(fault) = self.reconstruct(mode) {
+                // Answered after every output submitted before it.
+                self.run = Run::Ending { fault, owed: self.output_queue.len() };
+            }
+        }
+    }
+
+    /// Hands the predictor the reconstructed frames, those ready or each in turn where `mode`
+    /// blocks, and submits the requests it makes for them.
+    fn reconstruct(&mut self, mode: BlockingMode) -> EncodeResult<()> {
         while let Some(recon) = self.recon_queue.poll(mode)? {
             let requests = self.predictor.reconstructed(recon)?;
             if requests.is_empty() {
@@ -343,6 +413,48 @@ where
             for request in requests {
                 self.execute(request)?;
             }
+        }
+
+        Ok(())
+    }
+
+    /// The next answer in output order: an output synced, then, once every output owed ahead of
+    /// it is answered, the fault that ended the encoder, then [`EncodeError::Ended`].
+    fn next_coded(&mut self) -> EncodeResult<Option<CodedBitstreamBuffer>> {
+        if let Some(coded) = self.coded_queue.pop_front() {
+            return Ok(Some(coded));
+        }
+        match std::mem::replace(&mut self.run, Run::Ended) {
+            Run::Ending { fault, owed: 0 } => Err(fault),
+            Run::Ended => Err(EncodeError::Ended),
+            run => {
+                self.run = run;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Forces the predictor to yield the frames it holds, submitting its requests and syncing
+    /// what is submitted, until it holds none or a fault ends the encoder.
+    fn drain_predictor(&mut self) -> EncodeResult<()> {
+        while matches!(self.run, Run::Running)
+            && (self.predictor_frame_count > 0 || !self.recon_queue.is_empty())
+        {
+            if self.output_queue.is_empty() && self.recon_queue.is_empty() {
+                // The OutputQueue is empty and predictor holds frames, force it to yield a request
+                // to empty it's internal queue.
+                let requests = self.predictor.drain()?;
+                if requests.is_empty() {
+                    log::error!("failed to drain predictor, no request was returned");
+                    return Err(EncodeError::InvalidInternalState);
+                }
+
+                for request in requests {
+                    self.execute(request)?;
+                }
+            }
+
+            self.poll_pending(BlockingMode::Blocking);
         }
 
         Ok(())
@@ -359,19 +471,16 @@ where
     /// number of in-flight frames — ensuring each backend's per-frame transient
     /// resources (bitstream segment / feedback query) are read before they recycle
     /// — while still keeping several frames overlapped on the timeline.
+    ///
+    /// A fault is answered in output order, as [`VideoEncoder::poll`] answers it.
     pub fn poll_blocking(&mut self) -> EncodeResult<Option<CodedBitstreamBuffer>> {
-        if let Some(coded) = self.coded_queue.pop_front() {
-            return Ok(Some(coded));
-        }
-        if !self.output_queue.is_empty() {
+        if self.coded_queue.is_empty() {
             // Blocking-sync exactly the front (oldest) submitted promise.
-            if let Some(coded) = self.output_queue.poll(BlockingMode::Blocking)? {
-                self.coded_queue.push_back(coded);
-            }
+            self.sync_outputs(BlockingMode::Blocking, 1);
+            // Surface any further already-ready outputs + feed recons (non-blocking).
+            self.poll_pending(BlockingMode::NonBlocking);
         }
-        // Surface any further already-ready outputs + feed recons (non-blocking).
-        self.poll_pending(BlockingMode::NonBlocking)?;
-        Ok(self.coded_queue.pop_front())
+        self.next_coded()
     }
 }
 
@@ -407,39 +516,31 @@ where
         Ok(())
     }
 
+    /// Syncs every output submitted, blocking. A fault met on the way is not answered here but by
+    /// [`Self::poll`], after the outputs submitted before it, which the drain syncs.
     fn drain(&mut self) -> EncodeResult<()> {
         log::trace!("currently predictor holds {}", self.predictor_frame_count);
 
         // Drain the predictor
-        while self.predictor_frame_count > 0 || !self.recon_queue.is_empty() {
-            if self.output_queue.is_empty() && self.recon_queue.is_empty() {
-                // The OutputQueue is empty and predictor holds frames, force it to yield a request
-                // to empty it's internal queue.
-                let requests = self.predictor.drain()?;
-                if requests.is_empty() {
-                    log::error!("failed to drain predictor, no request was returned");
-                    return Err(EncodeError::InvalidInternalState);
-                }
-
-                for request in requests {
-                    self.execute(request)?;
-                }
-            }
-
-            self.poll_pending(BlockingMode::Blocking)?;
+        if let Err(fault) = self.drain_predictor() {
+            // Answered after every output submitted before it.
+            self.run = Run::Ending { fault, owed: self.output_queue.len() };
         }
 
         // There are still some requests being processed. Continue on polling them.
-        while !self.output_queue.is_empty() {
-            self.poll_pending(BlockingMode::Blocking)?;
+        while self.owed() > 0 {
+            self.poll_pending(BlockingMode::Blocking);
         }
 
         Ok(())
     }
 
+    /// Answers in output order. After a fault, which ends the encoder: the outputs submitted
+    /// before it, then the fault, once, then [`EncodeError::Ended`]; no output submitted after it
+    /// is synced or answered.
     fn poll(&mut self) -> EncodeResult<Option<CodedBitstreamBuffer>> {
         // Poll on output queue without blocking and try to dueue from coded queue
-        self.poll_pending(BlockingMode::NonBlocking)?;
-        Ok(self.coded_queue.pop_front())
+        self.poll_pending(BlockingMode::NonBlocking);
+        self.next_coded()
     }
 }

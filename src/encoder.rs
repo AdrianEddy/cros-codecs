@@ -198,6 +198,11 @@ pub enum EncodeError {
     H264SynthesizerError(H264SynthesizerError),
     H265SynthesizerError(H265SynthesizerError),
     AV1SynthesizerError(AV1SynthesizerError),
+    /// The encoder ended at a fault an earlier call answered (a coded output it could not sync,
+    /// a frame it could not reconstruct, predict or submit): it answers no output after the
+    /// fault, as the frames coded after it predict from what it lost. A stream goes on with a new
+    /// encoder.
+    Ended,
 }
 
 impl fmt::Display for EncodeError {
@@ -214,6 +219,7 @@ impl fmt::Display for EncodeError {
             EncodeError::H264SynthesizerError(x) => write!(f, "{}", x.to_string()),
             EncodeError::H265SynthesizerError(x) => write!(f, "{}", x.to_string()),
             EncodeError::AV1SynthesizerError(x) => write!(f, "{}", x.to_string()),
+            EncodeError::Ended => write!(f, "the encoder ended at an earlier fault"),
         }
     }
 }
