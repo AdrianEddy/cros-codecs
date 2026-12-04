@@ -16,7 +16,14 @@ v4l2 = ["v4l2r", "backend"]
 [dependencies]
 anyhow = { version = "1.0.75", optional = true }
 byteorder = { version = "1.4.3", optional = true }
-libva = { git = "https://github.com/chromeos/cros-libva", rev = "59384456ac2ae78c0c3e5515f41ef1efd9b802cf", package = "cros-libva", optional = true }
+# The owner's cros-libva fork (branch `mc/oxivideo`, from upstream 59384456):
+# `Config::query_surface_attributes` hands libva its count as a mutable
+# reference, `ReusableImage`, and a video-processing pipeline's `Buffer` keeps
+# what its parameters point at until the pass is rendered (oxivideo's VA-API
+# downscale states an input region, which an earlier revision frees before the
+# driver reads it). Named here rather than patched in by each consumer, so every
+# build of this revision takes them.
+libva = { git = "https://github.com/AdrianEddy/cros-libva", rev = "17e4e2e82bab2c86ea891a913ca37892ff361a59", package = "cros-libva", optional = true }
 v4l2r = { version = "0.0.5", package = "v4l2r", optional = true }
 log = { version = "0", features = ["release_max_level_debug"] }
 thiserror = { version = "1.0.58", optional = true }

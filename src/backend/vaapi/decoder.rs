@@ -64,7 +64,7 @@ impl<V: VideoFrame> DecodedHandleTrait for VaapiDecodedHandle<V> {
     }
 
     fn display_resolution(&self) -> Resolution {
-        self.picture.borrow().display_resolution
+        Resolution::from(self.picture.borrow().visible)
     }
 
     fn timestamp(&self) -> u64 {
@@ -195,6 +195,18 @@ impl<V: VideoFrame> VaapiDecodedHandle<V> {
     pub(crate) fn picture(&self) -> Ref<'_, VaapiDecodedPicture<V>> {
         self.picture.borrow()
     }
+
+    /// Where the visible rectangle of [`display_resolution`] starts in the decoded surface
+    /// (`(x, y)`, in luma samples): the stream's cropping offset, H.264's frame cropping or
+    /// H.265's conformance window, as the sequence the picture was decoded under states it (its
+    /// codec's `visible_rect`). A consumer that reads the surface reads the picture from there.
+    /// `(0, 0)` for VP8, VP9 and AV1, whose pictures are visible from the corner.
+    ///
+    /// [`display_resolution`]: DecodedHandleTrait::display_resolution
+    pub fn display_origin(&self) -> (u32, u32) {
+        let visible = self.picture.borrow().visible;
+        (visible.x, visible.y)
+    }
 }
 
 /// A decoded VA picture.
@@ -204,23 +216,23 @@ impl<V: VideoFrame> VaapiDecodedHandle<V> {
 pub(crate) struct VaapiDecodedPicture<V: VideoFrame> {
     backing_frame: Arc<V>,
     state: PictureState<<V as VideoFrame>::MemDescriptor>,
-    /// Actual resolution of the visible rectangle in the decoded buffer.
-    display_resolution: Resolution,
+    /// The visible rectangle in the decoded buffer: where it starts and its size.
+    visible: Rect,
     /// The grain-applied display target when this picture applies AV1 film grain;
     /// `None` when output == reconstruct (the common case).
     display: Option<VaapiDisplayTarget<V>>,
 }
 
 impl<V: VideoFrame> VaapiDecodedPicture<V> {
-    /// Creates a new pending picture on `surface_id`.
-    fn new(picture: VaapiPicture<V>, display_resolution: Resolution) -> anyhow::Result<Self> {
+    /// Creates a new pending picture on `surface_id`, whose visible rectangle is `visible`.
+    fn new(picture: VaapiPicture<V>, visible: Rect) -> anyhow::Result<Self> {
         let backing_frame = picture.backing_frame;
         let display = picture.display;
         let picture = picture.picture.begin()?.render()?.end()?;
         Ok(Self {
             backing_frame: backing_frame,
             state: PictureState::Pending(picture),
-            display_resolution: display_resolution,
+            visible,
             display,
         })
     }
@@ -252,9 +264,12 @@ impl<V: VideoFrame> VaapiDecodedPicture<V> {
 }
 
 /// What [`VaapiBackend::new_sequence`] negotiated for the current coded sequence: its
-/// stream info and the decode context created for it at its coded size.
+/// stream info, its visible rectangle and the decode context created for it at its coded size.
 pub(crate) struct NegotiatedSequence {
     pub(crate) stream_info: StreamInfo,
+    /// The visible rectangle in the coded size: its size is `stream_info`'s
+    /// `display_resolution`, and every picture of the sequence carries it.
+    pub(crate) visible: Rect,
     pub(crate) context: Rc<Context>,
 }
 
@@ -362,10 +377,11 @@ impl<V: VideoFrame> VaapiBackend<V> {
         let format = output_decoded_format(rt_format)?;
         let profile =
             stream_params.va_profile().context("deriving the VA profile of the sequence")?;
+        let visible = stream_params.visible_rect();
         let stream_info = StreamInfo {
             format,
             coded_resolution: stream_params.coded_size(),
-            display_resolution: Resolution::from(stream_params.visible_rect()),
+            display_resolution: Resolution::from(visible),
             min_num_frames: stream_params.min_num_surfaces(),
         };
         let Resolution { width, height } = stream_info.coded_resolution;
@@ -392,7 +408,7 @@ impl<V: VideoFrame> VaapiBackend<V> {
             .with_context(|| {
                 format!("creating the {width}x{height} VA decode context (VAProfile {profile})")
             })?;
-        Ok(NegotiatedSequence { stream_info, context })
+        Ok(NegotiatedSequence { stream_info, visible, context })
     }
 
     pub(crate) fn process_picture<Codec: StatelessCodec>(
@@ -403,8 +419,8 @@ impl<V: VideoFrame> VaapiBackend<V> {
         Self: StatelessDecoderBackendPicture<Codec>,
         for<'a> &'a Codec::FormatInfo: VaStreamInfo,
     {
-        let display_resolution = self.negotiated()?.stream_info.display_resolution;
-        let picture = VaapiDecodedPicture::new(picture, display_resolution)?;
+        let visible = self.negotiated()?.visible;
+        let picture = VaapiDecodedPicture::new(picture, visible)?;
         // The unit that decoded the picture shows it, unless the picture is hidden
         // and a later unit shows it (`duplicate_handle`).
         let timestamp = picture.state.timestamp();
