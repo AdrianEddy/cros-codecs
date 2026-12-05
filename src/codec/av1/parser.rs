@@ -1450,6 +1450,9 @@ pub struct Parser {
     tile_rows_log2: u32,
     tile_rows: u32,
     tile_size_bytes: u32,
+    /// Same as TileNum in the specification between tile groups: the first
+    /// tile of the frame's next tile group.
+    tile_num: u32,
 
     /// We keep this to implement frame_header_copy() in the specification, and to fill in
     /// StreamInfo render_width and render_height.
@@ -2375,7 +2378,7 @@ impl Parser {
             self.tile_rows = i as _;
 
             if self.tile_rows > MAX_TILE_ROWS as u32 {
-                return Err(format!("Invalid tile_rows {}", self.tile_cols));
+                return Err(format!("Invalid tile_rows {}", self.tile_rows));
             }
 
             /* compute this anyways */
@@ -2392,6 +2395,12 @@ impl Parser {
             let mut i = 0;
 
             while start_sb < sb_cols {
+                // TileCols is at most MAX_TILE_COLS (6.8.14).
+                if i == MAX_TILE_COLS {
+                    return Err(format!(
+                        "Invalid tile info: more than {MAX_TILE_COLS} tile columns"
+                    ));
+                }
                 self.mi_col_starts[i] = start_sb << sb_shift;
 
                 let max_width = std::cmp::min(sb_cols - start_sb, max_tile_width_sb);
@@ -2418,6 +2427,10 @@ impl Parser {
             let mut start_sb = 0;
             let mut i = 0;
             while start_sb < sb_rows {
+                // TileRows is at most MAX_TILE_ROWS (6.8.14).
+                if i == MAX_TILE_ROWS {
+                    return Err(format!("Invalid tile info: more than {MAX_TILE_ROWS} tile rows"));
+                }
                 self.mi_row_starts[i] = start_sb << sb_shift;
                 let max_height = std::cmp::min(sb_rows - start_sb, max_tile_height_sb);
                 ti.height_in_sbs_minus_1[i] = r.read_ns(max_height.try_into().unwrap())?;
@@ -3844,6 +3857,11 @@ impl Parser {
 
         let mut sz: u64 = r.0.num_bits_left() as u64 / 8;
 
+        // The tiles are those of the frame whose header was parsed last.
+        if !self.seen_frame_header {
+            return Err("Broken stream: a tile group without a frame header".into());
+        }
+
         let num_tiles = self.tile_rows * self.tile_cols;
         let start_bit_pos = r.0.position();
 
@@ -3858,6 +3876,17 @@ impl Parser {
             let tile_bits = (self.tile_cols_log2 + self.tile_rows_log2) as usize;
             tg.tg_start = r.0.read_bits::<u32>(tile_bits)?;
             tg.tg_end = r.0.read_bits::<u32>(tile_bits)?;
+        }
+
+        // tg_start is TileNum, the tile after the frame's previous tile group,
+        // and tg_end is no tile before it and none past the frame's (6.10.1).
+        // `tile_bits` bits state more tiles than a frame has unless NumTiles is
+        // a power of two.
+        if tg.tg_start != self.tile_num || tg.tg_end < tg.tg_start || tg.tg_end >= num_tiles {
+            return Err(format!(
+                "Invalid tile group: tiles {} to {} of {}, where the next tile is {}",
+                tg.tg_start, tg.tg_end, num_tiles, self.tile_num
+            ));
         }
 
         r.byte_alignment()?;
@@ -3876,8 +3905,22 @@ impl Parser {
             if last_tile {
                 tile_size = u32::try_from(sz).unwrap();
             } else {
-                tile_size = r.0.read_le::<u32>(self.tile_size_bytes.try_into().unwrap())? + 1;
-                sz -= u64::from(tile_size + self.tile_size_bytes);
+                // The tile and its size field are within the bytes left, which
+                // count the size field.
+                let tile_size_minus_1 =
+                    r.0.read_le::<u32>(self.tile_size_bytes.try_into().unwrap())?;
+                tile_size = tile_size_minus_1
+                    .checked_add(1)
+                    .filter(|&size| u64::from(size) + u64::from(self.tile_size_bytes) <= sz)
+                    .ok_or_else(|| {
+                        format!(
+                            "Invalid tile size: {} bytes and a {}-byte size field, {} bytes left",
+                            u64::from(tile_size_minus_1) + 1,
+                            self.tile_size_bytes,
+                            sz
+                        )
+                    })?;
+                sz -= u64::from(tile_size) + u64::from(self.tile_size_bytes);
             }
 
             let tile = Tile {
@@ -3887,8 +3930,8 @@ impl Parser {
                 tile_col,
                 mi_row_start: self.mi_row_starts[tile_row as usize],
                 mi_row_end: self.mi_row_starts[tile_row as usize + 1],
-                mi_col_start: self.mi_row_starts[tile_col as usize],
-                mi_col_end: self.mi_row_starts[tile_col as usize + 1],
+                mi_col_start: self.mi_col_starts[tile_col as usize],
+                mi_col_end: self.mi_col_starts[tile_col as usize + 1],
             };
 
             tg.tiles.push(tile);
@@ -3902,6 +3945,7 @@ impl Parser {
 
             tile_num += 1;
         }
+        self.tile_num = tile_num;
 
         if tg.tg_end == num_tiles - 1 {
             // left to the accelerator:
@@ -3952,7 +3996,7 @@ impl Parser {
                 self.last_frame_header = None;
                 self.seen_frame_header = false;
             } else {
-                /* TileNum = 0 */
+                self.tile_num = 0;
                 self.seen_frame_header = true;
                 self.last_frame_header = Some(header.clone());
             }
@@ -4072,6 +4116,7 @@ impl Default for Parser {
             tile_rows_log2: Default::default(),
             tile_rows: Default::default(),
             tile_size_bytes: Default::default(),
+            tile_num: Default::default(),
             sequence_header: Default::default(),
         }
     }
@@ -4101,10 +4146,15 @@ impl Clone for Parser {
             tile_rows_log2: self.tile_rows_log2,
             tile_rows: self.tile_rows,
             tile_size_bytes: self.tile_size_bytes,
+            tile_num: self.tile_num,
             sequence_header,
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tile_group_tests.rs"]
+mod tile_group_tests;
 
 #[cfg(test)]
 mod tests {
