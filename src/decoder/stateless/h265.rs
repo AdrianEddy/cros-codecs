@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #[cfg(test)]
+mod forget_stream_tests;
+#[cfg(test)]
 mod negotiation_tests;
 #[cfg(feature = "vaapi")]
 mod vaapi;

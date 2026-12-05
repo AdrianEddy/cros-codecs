@@ -430,6 +430,29 @@ where
         })
     }
 
+    /// Forget the stream decoded so far, as a decoder new on this backend knows none: the codec's
+    /// state goes (an H.264 or H.265 decoder's parameter sets with it), and the decoder awaits the
+    /// next stream's format, which it negotiates at that stream's first sequence header. The
+    /// backend stays, with what it built for the stream before, and so do the pictures the ready
+    /// queue holds.
+    ///
+    /// A flush ([`StatelessVideoDecoder::flush`]) keeps the codec's state, so that decoding resumes
+    /// under the stream's parameter sets at its next key frame, as a seek within the stream does.
+    /// A client that decodes independent bitstreams one after another on one backend (the coded
+    /// images of a still-image file, each one with parameter sets of its own) flushes each and then
+    /// forgets it. The next one then decodes under its own parameter sets alone (a slice that names
+    /// a parameter set it never brought fails, as on a new decoder, instead of decoding under the
+    /// one before it), and its format is negotiated at its own sequence header, as a new decoder's
+    /// is.
+    ///
+    /// Call it once the decoder is flushed: a picture still in progress would be dropped with the
+    /// codec's state.
+    pub fn forget_stream(&mut self) {
+        self.codec = Default::default();
+        self.decoding_state = DecodingState::AwaitingStreamInfo;
+        self.coded_resolution = Default::default();
+    }
+
     /// Switch the decoder into `AwaitingFormat` state, making it refuse any input until the
     /// `FormatChanged` event is processed.
     fn await_format_change(&mut self, format_info: C::FormatInfo) {
