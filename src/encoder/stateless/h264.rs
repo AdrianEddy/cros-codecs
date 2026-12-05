@@ -34,6 +34,10 @@ pub mod vaapi;
 #[path = "h264/tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "h264/entropy_tests.rs"]
+mod entropy_tests;
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum IsReference {
     No,

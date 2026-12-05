@@ -139,6 +139,8 @@ fn encoder(script: Script) -> (StatelessEncoder<u64, HostBackend>, Shared) {
         initial_tunings: Tunings::default(),
         color: None,
         emit_parameter_sets: true,
+        cabac: true,
+        transform_8x8: true,
     };
     let encoder = StatelessEncoder::new_h264(
         HostBackend { script: Rc::clone(&script) },

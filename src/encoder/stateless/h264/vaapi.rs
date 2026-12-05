@@ -29,6 +29,19 @@
 //! the rate control, the packed SPS and PPS, then the slice's packed header and its slice
 //! parameters. A driver that parses the packed slice header (radeonsi) needs the picture
 //! parameters (whether the picture is an IDR) and the PPS before it.
+//!
+//! ## CABAC and the 8x8 transform
+//!
+//! VA-API has no capability for either; the picture parameters ask for them
+//! (`entropy_coding_mode_flag`, `transform_8x8_mode_flag`, from the PPS). Every VA driver that
+//! encodes Main codes CABAC (iHD, radeonsi, Mesa's d3d12; FFmpeg's and GStreamer's VA-API
+//! encoders choose it by profile alone), so it follows the profile
+//! ([`EncoderConfig::cabac`]). The 8x8 transform a driver may not code: radeonsi codes it on VCN 5
+//! alone and elsewhere codes without it. Where the driver takes packed headers it writes the PPS
+//! it codes with (radeonsi writes its own flag; iHD, which writes the packed PPS as given, codes
+//! the 8x8 transform on every engine that encodes High), so the stream states what was coded.
+//! Where it takes none the predictor writes the PPS in band, and would state an 8x8 transform the
+//! driver's slices may lack, so there the backend asks for none ([`vaapi_encoder_config`]).
 
 use std::any::Any;
 use std::borrow::Borrow;
@@ -526,19 +539,31 @@ impl<V: VideoFrame> StatelessEncoder<V, VaapiBackend<V::MemDescriptor, Surface<V
             packed_headers,
         )?;
 
-        // Who writes the parameter sets is this backend's to decide (module doc): the driver,
-        // from the packed SPS and PPS, where it takes packed headers; the predictor, in band,
-        // where it does not.
-        let mut config = config;
-        config.emit_parameter_sets = packed_headers == libva::VA_ENC_PACKED_HEADER_NONE;
-
-        Self::new_h264(backend, config, blocking_mode)
+        Self::new_h264(backend, vaapi_encoder_config(config, packed_headers), blocking_mode)
     }
+}
+
+/// `config` as this backend codes it with a driver that takes `packed_headers` (the module doc).
+/// Who writes the parameter sets: the driver, from the packed SPS and PPS, where it takes packed
+/// headers; the predictor, in band, where it does not. And the 8x8 transform only where the
+/// driver writes the PPS it codes with, the packed-header case.
+pub(crate) fn vaapi_encoder_config(
+    mut config: EncoderConfig,
+    packed_headers: u32,
+) -> EncoderConfig {
+    let packed = packed_headers != libva::VA_ENC_PACKED_HEADER_NONE;
+    config.emit_parameter_sets = !packed;
+    config.transform_8x8 &= packed;
+    config
 }
 
 #[cfg(test)]
 #[path = "vaapi_packed_header_tests.rs"]
 mod packed_header_tests;
+
+#[cfg(test)]
+#[path = "vaapi_entropy_tests.rs"]
+mod entropy_tests;
 
 #[cfg(test)]
 pub(super) mod tests {

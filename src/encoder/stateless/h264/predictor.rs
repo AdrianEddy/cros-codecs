@@ -88,7 +88,7 @@ impl<Picture, Reference> LowDelayH264<Picture, Reference> {
     fn new_sequence(&mut self) {
         trace!("beginning new sequence");
         let sps = build_sps(&self.delegate.config, self.limit, &self.tunings);
-        let pps = build_pps(&sps, &self.tunings);
+        let pps = build_pps(&self.delegate.config, &sps, &self.tunings);
         self.delegate.sps = Some(sps);
         self.delegate.pps = Some(pps);
         self.delegate.pps_changed = false;
@@ -177,9 +177,22 @@ fn build_sps(config: &EncoderConfig, limit: u16, tunings: &Tunings) -> Rc<Sps> {
     sps.build()
 }
 
+/// Whether `profile` codes CABAC: every profile but Baseline (the Constrained Baseline the VA-API
+/// backend maps it to included) and Extended (H.264 A.2.1, A.2.3).
+fn profile_has_cabac(profile: Profile) -> bool {
+    !matches!(profile, Profile::Baseline | Profile::Extended)
+}
+
+/// Whether `profile` has the 8x8 transform: the High profiles. Baseline, Main and Extended PPSs
+/// carry no `transform_8x8_mode_flag` (A.2.1 to A.2.3).
+fn profile_has_transform_8x8(profile: Profile) -> bool {
+    matches!(profile, Profile::High | Profile::High10 | Profile::High422P)
+}
+
 /// The PPS over `sps` at `tunings`. Its initial QP is the constant QP, or the middle of the
-/// quality bounds, within `MIN_QP..=MAX_QP`.
-fn build_pps(sps: &Rc<Sps>, tunings: &Tunings) -> Rc<Pps> {
+/// quality bounds, within `MIN_QP..=MAX_QP`. It codes CABAC and takes the 8x8 transform where
+/// `config` asks for them and its profile has them.
+fn build_pps(config: &EncoderConfig, sps: &Rc<Sps>, tunings: &Tunings) -> Rc<Pps> {
     let min_qp = tunings.min_quality.clamp(MIN_QP as u32, MAX_QP as u32);
     let max_qp = tunings.max_quality.clamp(min_qp, MAX_QP as u32);
 
@@ -191,6 +204,8 @@ fn build_pps(sps: &Rc<Sps>, tunings: &Tunings) -> Rc<Pps> {
 
     PpsBuilder::new(Rc::clone(sps))
         .pic_parameter_set_id(0)
+        .entropy_coding_mode_flag(config.cabac && profile_has_cabac(config.profile))
+        .transform_8x8_mode_flag(config.transform_8x8 && profile_has_transform_8x8(config.profile))
         .pic_init_qp(init_qp)
         .deblocking_filter_control_present_flag(true)
         .num_ref_idx_l0_default_active(1)
@@ -352,7 +367,7 @@ impl<Picture, Reference>
         let Some(sps) = self.delegate.sps.as_ref() else {
             return Ok(());
         };
-        let pps = build_pps(sps, tunings);
+        let pps = build_pps(&self.delegate.config, sps, tunings);
         if self.delegate.pps.as_ref() != Some(&pps) {
             self.delegate.pps = Some(pps);
             self.delegate.pps_changed = true;

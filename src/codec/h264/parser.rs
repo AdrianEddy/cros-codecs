@@ -1706,6 +1706,16 @@ impl PpsBuilder {
         self
     }
 
+    pub fn entropy_coding_mode_flag(mut self, value: bool) -> Self {
+        self.0.entropy_coding_mode_flag = value;
+        self
+    }
+
+    pub fn transform_8x8_mode_flag(mut self, value: bool) -> Self {
+        self.0.transform_8x8_mode_flag = value;
+        self
+    }
+
     pub fn num_ref_idx_l0_default_active_minus1(mut self, value: u8) -> Self {
         self.0.num_ref_idx_l0_default_active_minus1 = value;
         self

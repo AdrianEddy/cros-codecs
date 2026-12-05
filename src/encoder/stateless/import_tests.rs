@@ -106,6 +106,8 @@ fn a_refused_import_leaves_the_stream_coding_on() {
         initial_tunings: Tunings::default(),
         color: None,
         emit_parameter_sets: true,
+        cabac: true,
+        transform_8x8: true,
     };
     let mut encoder: StatelessEncoder<Input, HostBackend> = StatelessEncoder::new_h264(
         HostBackend { coded: Rc::clone(&coded) },

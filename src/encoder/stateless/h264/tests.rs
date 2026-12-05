@@ -44,6 +44,8 @@ fn config(color: Option<EncoderColorInfo>) -> EncoderConfig {
         initial_tunings: Tunings::default(),
         color,
         emit_parameter_sets: true,
+        cabac: true,
+        transform_8x8: true,
     }
 }
 

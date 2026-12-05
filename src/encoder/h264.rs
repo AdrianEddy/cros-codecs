@@ -36,6 +36,15 @@ pub struct EncoderConfig {
     /// packed headers (the driver writes the SPS and PPS the backend packs),
     /// `true` where it does not.
     pub emit_parameter_sets: bool,
+    /// Whether the stream codes CABAC (`entropy_coding_mode_flag`) where its profile has it:
+    /// Main and every High profile. Baseline and Extended code CAVLC whatever this says (H.264
+    /// A.2.1, A.2.3). Default `true`, as FFmpeg's hardware encoders code Main and above.
+    pub cabac: bool,
+    /// Whether the stream may take the 8x8 transform (`transform_8x8_mode_flag`) where its
+    /// profile has it: the High profiles. Below High the PPS has no such syntax (A.2.2). Default
+    /// `true`. A backend whose driver may not code it clears it: the VA-API backend where the
+    /// driver writes no PPS of its own (`StatelessEncoder::new_vaapi`).
+    pub transform_8x8: bool,
 }
 
 impl Default for EncoderConfig {
@@ -49,6 +58,8 @@ impl Default for EncoderConfig {
             initial_tunings: Default::default(),
             color: None,
             emit_parameter_sets: true,
+            cabac: true,
+            transform_8x8: true,
         }
     }
 }
