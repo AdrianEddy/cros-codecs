@@ -171,13 +171,12 @@ fn predictor_with_rc(rate_control: RateControl, tunings: Tunings) -> LowDelayAV1
 
 #[test]
 fn cbr_seeds_midpoint_base_q_idx() {
-    let mut pred =
-        predictor_with_rc(RateControl::ConstantBitrate(4_000_000), Tunings::default());
+    let mut pred = predictor_with_rc(RateControl::ConstantBitrate(4_000_000), Tunings::default());
 
-    // Default quality bounds span the full AV1 domain [0, 255] → midpoint 127.
+    // Default quality bounds span the coded AV1 domain [1, 255] → midpoint 128.
     let req = pred.request_keyframe((), frame_meta(0), true).unwrap();
     assert_eq!(req.frame.frame_type, FrameType::KeyFrame);
-    assert_eq!(req.frame.quantization_params.base_q_idx, 127);
+    assert_eq!(req.frame.quantization_params.base_q_idx, 128);
 }
 
 #[test]
@@ -188,7 +187,7 @@ fn vbr_seeds_midpoint_base_q_idx() {
     );
 
     let req = pred.request_keyframe((), frame_meta(0), true).unwrap();
-    assert_eq!(req.frame.quantization_params.base_q_idx, 127);
+    assert_eq!(req.frame.quantization_params.base_q_idx, 128);
 
     // The midpoint respects the tunings' quality bounds.
     let mut pred = predictor_with_rc(
@@ -248,7 +247,7 @@ fn bitrate_controlled_flow_keeps_predictor_state_consistent() {
         let requests = pred.new_frame((), frame_meta(0)).unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].frame.frame_type, FrameType::KeyFrame);
-        assert_eq!(requests[0].frame.quantization_params.base_q_idx, 127);
+        assert_eq!(requests[0].frame.quantization_params.base_q_idx, 128);
 
         // Second frame waits for the keyframe's reconstructed reference.
         let requests = pred.new_frame((), frame_meta(1)).unwrap();
@@ -258,7 +257,7 @@ fn bitrate_controlled_flow_keeps_predictor_state_consistent() {
         let requests = pred.reconstructed(()).unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].frame.frame_type, FrameType::InterFrame);
-        assert_eq!(requests[0].frame.quantization_params.base_q_idx, 127);
+        assert_eq!(requests[0].frame.quantization_params.base_q_idx, 128);
 
         // Both inputs came back out: the predictor holds no leftover frames, so
         // the encoder's `predictor_frame_count` bookkeeping stays balanced.

@@ -2,6 +2,31 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+//! VA-API stateless AV1 encoder backend.
+//!
+//! ## Packed headers
+//!
+//! Where the driver takes packed sequence and frame headers (`VAConfigAttribEncPackedHeaders`
+//! holds `SEQUENCE` and `PICTURE`: iHD, radeonsi), every key frame packs its sequence header and
+//! every frame its frame header, as FFmpeg's `vaapi_encode_av1.c` does, and the coded buffer
+//! holds the temporal unit from the sequence header on: iHD writes the packed headers ahead of
+//! the tile group, radeonsi writes its own frame header from the one it parsed. The backend
+//! writes the temporal delimiter ahead of it.
+//!
+//! Under a rate controller (CBR, VBR) the driver picks each frame's quantizer, and with it the
+//! deblocking and CDEF parameters, so the frame header must state them after the encode: the
+//! picture parameters say where the packed frame header holds `base_q_idx`,
+//! `loop_filter_params()` and `cdef_params()` and the driver writes its values there
+//! (`bit_offset_qindex` and the others, `va_enc_av1.h`; the header's `obu_size` takes the fixed
+//! length `VAConfigAttribEncAV1Ext2` asks for, so the rewrite moves nothing ahead of it). Under
+//! constant quality the driver filters with the picture parameters' values, the ones the frame
+//! header states.
+//!
+//! A driver that takes no packed headers codes the tile group alone, behind the predictor's
+//! temporal delimiter, sequence and frame headers. Its frame header can only state what the
+//! driver codes under constant quality, so such a driver encodes constant quality only.
+
+use std::convert::Infallible;
 use std::num::TryFromIntError;
 use std::rc::Rc;
 
@@ -12,7 +37,9 @@ use libva::AV1EncPictureFlags;
 use libva::AV1EncQMatrixFlags;
 use libva::AV1EncSeqFields;
 use libva::AV1EncTileGroupObuHdrInfo;
+use libva::Display;
 use libva::EncCodedBuffer;
+use libva::EncPackedHeaderType;
 use libva::EncPictureParameterBufferAV1;
 use libva::EncSegParamAV1;
 use libva::EncSegParamFlagsAV1;
@@ -22,6 +49,9 @@ use libva::Picture;
 use libva::RefFrameCtrlAV1;
 use libva::Surface;
 use libva::SurfaceMemoryDescriptor;
+use libva::VAEntrypoint::VAEntrypointEncSlice;
+use libva::VAEntrypoint::VAEntrypointEncSliceLP;
+use libva::VAProfile;
 use libva::VAProfile::VAProfileAV1Profile0;
 use libva::VAProfile::VAProfileAV1Profile1;
 use libva::VaError;
@@ -32,14 +62,23 @@ use crate::backend::vaapi::encoder::tunings_to_libva_rc;
 use crate::backend::vaapi::encoder::CodedOutputPromise;
 use crate::backend::vaapi::encoder::Reconstructed;
 use crate::backend::vaapi::encoder::VaapiBackend;
+use crate::codec::av1::parser::FrameHeaderObu;
+use crate::codec::av1::parser::FrameType;
+use crate::codec::av1::parser::ObuHeader;
+use crate::codec::av1::parser::ObuType;
 use crate::codec::av1::parser::Profile;
 use crate::codec::av1::parser::ReferenceFrameType;
+use crate::codec::av1::parser::SequenceHeaderObu;
+use crate::codec::av1::parser::TemporalDelimiterObu;
 use crate::codec::av1::parser::CDEF_MAX;
 use crate::codec::av1::parser::MAX_SEGMENTS;
 use crate::codec::av1::parser::MAX_TILE_COLS;
 use crate::codec::av1::parser::MAX_TILE_ROWS;
 use crate::codec::av1::parser::REFS_PER_FRAME;
 use crate::codec::av1::parser::SEG_LVL_MAX;
+use crate::codec::av1::synthesizer::FrameHeaderLayout;
+use crate::codec::av1::synthesizer::Synthesizer;
+use crate::codec::av1::synthesizer::SynthesizerError;
 use crate::encoder::av1::EncoderConfig;
 use crate::encoder::av1::AV1;
 use crate::encoder::stateless::av1::predictor::MAX_BASE_QINDEX;
@@ -52,6 +91,7 @@ use crate::encoder::stateless::StatelessBackendResult;
 use crate::encoder::stateless::StatelessEncoder;
 use crate::encoder::stateless::StatelessVideoEncoderBackend;
 use crate::encoder::EncodeResult;
+use crate::encoder::RateControl;
 use crate::video_frame::VideoFrame;
 use crate::BlockingMode;
 use crate::Fourcc;
@@ -79,6 +119,90 @@ impl From<BackendError> for StatelessBackendError {
 }
 
 type Result<T> = std::result::Result<T, BackendError>;
+
+/// The packed headers the backend gives a driver whose `VAConfigAttribEncPackedHeaders` is
+/// `attrib_value`: the sequence and the frame header where it takes both, else none (the
+/// module doc). Pure, unit tested without a driver.
+pub(crate) fn decide_packed_headers(attrib_value: u32) -> u32 {
+    const NEED: u32 = libva::VA_ENC_PACKED_HEADER_SEQUENCE | libva::VA_ENC_PACKED_HEADER_PICTURE;
+    if attrib_value != libva::VA_ATTRIB_NOT_SUPPORTED && attrib_value & NEED == NEED {
+        NEED
+    } else {
+        libva::VA_ENC_PACKED_HEADER_NONE
+    }
+}
+
+/// How many bytes a packed frame header's `obu_size` takes for a driver whose
+/// `VAConfigAttribEncAV1Ext2` is `attrib_value`: its `obu_size_bytes_minus1` (bits 2 and 3) plus
+/// one, or the 4 bytes `va_enc_av1.h` describes the packed frame header with
+/// (`size_in_bits_frame_hdr_obu`) where the driver does not say. Pure, unit tested without a
+/// driver.
+pub(crate) fn obu_size_bytes(attrib_value: u32) -> usize {
+    if attrib_value == libva::VA_ATTRIB_NOT_SUPPORTED {
+        4
+    } else {
+        ((attrib_value >> 2) & 0x3) as usize + 1
+    }
+}
+
+/// VA-API's CDEF strengths (`cdef_y_strengths`, `cdef_uv_strengths`): each entry's primary
+/// strength above its secondary strength's 2-bit code, `(pri << 2) | sec`, as the decode side
+/// packs them. This crate stores a secondary strength as AV1 reads it, the code 3 as 4 (5.9.19),
+/// so a stored 4 packs as 3.
+pub(crate) fn va_cdef_strengths(
+    pri: &[u32; CDEF_MAX],
+    sec: &[u32; CDEF_MAX],
+) -> Result<[u8; CDEF_MAX]> {
+    let mut strengths = [0u8; CDEF_MAX];
+    for (i, strength) in strengths.iter_mut().enumerate() {
+        let sec = if sec[i] == 4 { 3 } else { sec[i] };
+        *strength = u8::try_from(((pri[i] & 0xf) << 2) | (sec & 0x3))?;
+    }
+    Ok(strengths)
+}
+
+/// Query the driver's packed-header support for `profile`/`entrypoint` and apply
+/// [`decide_packed_headers`]; a failed query counts as none.
+fn query_packed_headers(
+    display: &Display,
+    profile: VAProfile::Type,
+    entrypoint: libva::VAEntrypoint::Type,
+) -> u32 {
+    let mut attrs = [libva::VAConfigAttrib {
+        type_: libva::VAConfigAttribType::VAConfigAttribEncPackedHeaders,
+        value: 0,
+    }];
+    match display.get_config_attributes(profile, entrypoint, &mut attrs) {
+        Ok(()) => decide_packed_headers(attrs[0].value),
+        Err(_) => libva::VA_ENC_PACKED_HEADER_NONE,
+    }
+}
+
+/// Query the driver's `VAConfigAttribEncAV1Ext2` for `profile`/`entrypoint` and apply
+/// [`obu_size_bytes`]; a failed query counts as one the driver does not answer.
+fn query_obu_size_bytes(
+    display: &Display,
+    profile: VAProfile::Type,
+    entrypoint: libva::VAEntrypoint::Type,
+) -> usize {
+    let mut attrs = [libva::VAConfigAttrib {
+        type_: libva::VAConfigAttribType::VAConfigAttribEncAV1Ext2,
+        value: 0,
+    }];
+    match display.get_config_attributes(profile, entrypoint, &mut attrs) {
+        Ok(()) => obu_size_bytes(attrs[0].value),
+        Err(_) => obu_size_bytes(libva::VA_ATTRIB_NOT_SUPPORTED),
+    }
+}
+
+/// Where the packed headers of a frame put what a rate controller rewrites: the frame header's
+/// [`FrameHeaderLayout`] and the bytes of the sequence header packed ahead of it (none on an
+/// inter frame). FFmpeg counts `byte_offset_frame_hdr_obu_size` from the first packed header,
+/// the sequence header where the frame packs one.
+struct PackedLayout {
+    frame_header: FrameHeaderLayout,
+    sequence_header_bytes: u32,
+}
 
 impl<M, Handle> StatelessVideoEncoderBackend<AV1> for VaapiBackend<M, Handle>
 where
@@ -181,10 +305,14 @@ where
         RefFrameCtrlAV1::new(ctrl[0], ctrl[1], ctrl[2], ctrl[3], ctrl[4], ctrl[5], ctrl[6])
     }
 
+    /// The picture parameters of `request`, with `rate_control` the packed headers' layout
+    /// where a rate controller rewrites them (the module doc), `None` under constant quality or
+    /// without packed headers.
     fn build_pic_param(
         request: &Request<H>,
         recon: &Reconstructed,
         coded: &EncCodedBuffer,
+        rate_control: Option<&PackedLayout>,
     ) -> Result<EncPictureParameterBufferAV1> {
         let coded_buf = coded.id();
         let reconstructed_frame = recon.surface_id();
@@ -325,16 +453,12 @@ where
 
         let cdef_damping_minus_3 = u8::try_from(request.frame.cdef_params.cdef_damping - 3)?;
 
-        let cdef_bits = u8::try_from(request.frame.cdef_params.cdef_bits)?;
-        let mut cdef_y_strengths = [0u8; CDEF_MAX];
-        for (i, strength) in cdef_y_strengths.iter_mut().enumerate() {
-            *strength = u8::try_from(request.frame.cdef_params.cdef_y_pri_strength[i])?;
-        }
-
-        let mut cdef_uv_strengths = [0u8; CDEF_MAX];
-        for (i, strength) in cdef_uv_strengths.iter_mut().enumerate() {
-            *strength = u8::try_from(request.frame.cdef_params.cdef_uv_pri_strength[i])?;
-        }
+        let cdef = &request.frame.cdef_params;
+        let cdef_bits = u8::try_from(cdef.cdef_bits)?;
+        let cdef_y_strengths =
+            va_cdef_strengths(&cdef.cdef_y_pri_strength, &cdef.cdef_y_sec_strength)?;
+        let cdef_uv_strengths =
+            va_cdef_strengths(&cdef.cdef_uv_pri_strength, &cdef.cdef_uv_sec_strength)?;
 
         let yframe_restoration_type =
             request.frame.loop_restoration_params.frame_restoration_type[0] as u16;
@@ -349,16 +473,31 @@ where
         // Warped motion params
         let wm = [Default::default(); REFS_PER_FRAME];
 
-        // Ignore by driver
-        const BIT_OFFSET_QINDEX: u32 = 0;
+        // Where the driver's rate control writes the frame's quantizer and filters into the
+        // packed frame header, and the header's size it updates; 0 under constant quality, where
+        // `va_enc_av1.h` has the driver ignore them. Segmentation is off, so it writes none.
         const BIT_OFFSET_SEGMENTATION: u32 = 0;
-        const BIT_OFFSET_LOOPFILTER_PARAMS: u32 = 0;
-        const BIT_OFFSET_CDEF_PARAMS: u32 = 0;
-        const SIZE_IN_BITS_CDEF_PARAMS: u32 = 0;
-
-        // TODO: use packed header and fill for bitrate control
-        const BYTE_OFFSET_FRAME_HDR_OBU_SIZE: u32 = 0;
-        const SIZE_IN_BITS_FRAME_HDR_OBU: u32 = 0;
+        let (
+            bit_offset_qindex,
+            bit_offset_loopfilter_params,
+            bit_offset_cdef_params,
+            size_in_bits_cdef_params,
+            byte_offset_frame_hdr_obu_size,
+            size_in_bits_frame_hdr_obu,
+        ) = match rate_control {
+            Some(packed) => {
+                let fh = &packed.frame_header;
+                (
+                    fh.base_q_idx,
+                    fh.loop_filter_params,
+                    fh.cdef_params,
+                    fh.cdef_params_size,
+                    packed.sequence_header_bytes + fh.obu_size_byte,
+                    fh.size_in_bits,
+                )
+            }
+            None => (0, 0, 0, 0, 0, 0),
+        };
 
         let temporal_id = u8::try_from(request.frame.obu_header.temporal_id)?;
         let spatial_id = u8::try_from(request.frame.obu_header.spatial_id)?;
@@ -462,13 +601,13 @@ where
                 lr_uv_shift,
             ),
             wm,
-            BIT_OFFSET_QINDEX,
+            bit_offset_qindex,
             BIT_OFFSET_SEGMENTATION,
-            BIT_OFFSET_LOOPFILTER_PARAMS,
-            BIT_OFFSET_CDEF_PARAMS,
-            SIZE_IN_BITS_CDEF_PARAMS,
-            BYTE_OFFSET_FRAME_HDR_OBU_SIZE,
-            SIZE_IN_BITS_FRAME_HDR_OBU,
+            bit_offset_loopfilter_params,
+            bit_offset_cdef_params,
+            size_in_bits_cdef_params,
+            byte_offset_frame_hdr_obu_size,
+            size_in_bits_frame_hdr_obu,
             &AV1EncTileGroupObuHdrInfo::new(
                 request.frame.obu_header.extension_flag,
                 request.frame.obu_header.has_size_field,
@@ -493,16 +632,59 @@ where
 {
     fn encode_tile_group(
         &mut self,
-        request: BackendRequest<Self::Picture, Self::Reconstructed>,
+        mut request: BackendRequest<Self::Picture, Self::Reconstructed>,
     ) -> StatelessBackendResult<(Self::ReconPromise, Self::CodedPromise)> {
         let coded_buf = self.new_coded_buffer(&request.tunings.rate_control)?;
         let recon = self.new_scratch_picture()?;
+
+        // With packed headers the driver writes the temporal unit from the sequence header on
+        // (the module doc): the key frame's sequence header and the frame header are packed, the
+        // backend writes the temporal delimiter ahead. Without them the predictor's temporal
+        // delimiter, sequence and frame headers go ahead of the driver's tile group.
+        let packed = self.packed_headers() != libva::VA_ENC_PACKED_HEADER_NONE;
+        let mut sequence_header = Vec::new();
+        let mut frame_header = Vec::new();
+        let mut coded_output = std::mem::take(&mut request.coded_output);
+        let mut layout = None;
+        if packed {
+            let keyframe = request.frame.frame_type == FrameType::KeyFrame;
+            if keyframe {
+                Synthesizer::<'_, SequenceHeaderObu, _>::synthesize(
+                    &request.sequence,
+                    &mut sequence_header,
+                )
+                .map_err(synthesis_error)?;
+            }
+            let frame_header_layout = Synthesizer::<'_, FrameHeaderObu, _>::synthesize_with_layout(
+                &request.frame,
+                &request.sequence,
+                self.obu_size_bytes(),
+                &mut frame_header,
+            )
+            .map_err(synthesis_error)?;
+            layout = Some(PackedLayout {
+                frame_header: frame_header_layout,
+                sequence_header_bytes: u32::try_from(sequence_header.len())
+                    .map_err(BackendError::from)?,
+            });
+
+            coded_output.clear();
+            Synthesizer::<'_, TemporalDelimiterObu, _>::synthesize(
+                &TemporalDelimiterObu { obu_header: temporal_delimiter_header() },
+                &mut coded_output,
+            )
+            .map_err(synthesis_error)?;
+        }
+        let rate_control = match request.tunings.rate_control {
+            RateControl::ConstantQuality(_) => None,
+            _ => layout.as_ref(),
+        };
 
         let seq_param = Self::build_seq_param(&request)?;
         let seq_param =
             libva::BufferType::EncSequenceParameter(libva::EncSequenceParameter::AV1(seq_param));
 
-        let pic_param = Self::build_pic_param(&request, &recon, &coded_buf)?;
+        let pic_param = Self::build_pic_param(&request, &recon, &coded_buf, rate_control)?;
         let pic_param =
             libva::BufferType::EncPictureParameter(libva::EncPictureParameter::AV1(pic_param));
 
@@ -519,9 +701,10 @@ where
             tunings_to_libva_rc::<{ MIN_BASE_QINDEX }, { MAX_BASE_QINDEX }>(&request.tunings)?;
         let rc_param =
             libva::BufferType::EncMiscParameter(libva::EncMiscParameter::RateControl(rc_param));
-        let framerate_param = libva::BufferType::EncMiscParameter(libva::EncMiscParameter::FrameRate(
-            libva::EncMiscParameterFrameRate::new(request.tunings.framerate, 0),
-        ));
+        let framerate_param =
+            libva::BufferType::EncMiscParameter(libva::EncMiscParameter::FrameRate(
+                libva::EncMiscParameterFrameRate::new(request.tunings.framerate, 0),
+            ));
 
         let mut references = Vec::new();
 
@@ -536,11 +719,27 @@ where
         let mut picture =
             Picture::new(request.input_meta.timestamp, Rc::clone(self.context()), request.input);
 
+        // FFmpeg's order (`vaapi_encode.c`): the sequence and picture parameters, the rate
+        // control, the packed sequence and frame headers, then the tile group's parameters. A
+        // driver that parses the packed frame header (radeonsi) reads it over the picture
+        // parameters.
         picture.add_buffer(self.context().create_buffer(seq_param)?);
         picture.add_buffer(self.context().create_buffer(pic_param)?);
-        picture.add_buffer(self.context().create_buffer(tg_param)?);
         picture.add_buffer(self.context().create_buffer(rc_param)?);
         picture.add_buffer(self.context().create_buffer(framerate_param)?);
+        if packed {
+            if !sequence_header.is_empty() {
+                self.add_packed_header(&mut picture, EncPackedHeaderType::Sequence, |w| {
+                    w.extend_from_slice(&sequence_header);
+                    Ok::<u8, Infallible>(0)
+                })?;
+            }
+            self.add_packed_header(&mut picture, EncPackedHeaderType::Picture, |w| {
+                w.extend_from_slice(&frame_header);
+                Ok::<u8, Infallible>(0)
+            })?;
+        }
+        picture.add_buffer(self.context().create_buffer(tg_param)?);
 
         // Start processing the picture encoding
         let picture = picture.begin().map_err(BackendError::BeginPictureError)?;
@@ -552,9 +751,24 @@ where
         let reference_promise = ReadyPromise::from(recon);
 
         let bitstream_promise =
-            CodedOutputPromise::new(picture, references, coded_buf, request.coded_output);
+            CodedOutputPromise::new(picture, references, coded_buf, coded_output);
 
         Ok((reference_promise, bitstream_promise))
+    }
+}
+
+fn synthesis_error(e: SynthesizerError) -> StatelessBackendError {
+    StatelessBackendError::Other(anyhow::anyhow!("packed AV1 header: {e}"))
+}
+
+/// The OBU header of a temporal delimiter, as the predictor writes it.
+fn temporal_delimiter_header() -> ObuHeader {
+    ObuHeader {
+        obu_type: ObuType::TemporalDelimiter,
+        extension_flag: false,
+        has_size_field: true,
+        temporal_id: 0,
+        spatial_id: 0,
     }
 }
 
@@ -582,18 +796,39 @@ impl<V: VideoFrame>
         // framerate misc params are submitted in `encode_tile_group`.
         let bitrate_control = rate_control_to_va_rc(&config.initial_tunings.rate_control)?;
 
-        let backend = VaapiBackend::new(
+        let entrypoint = if low_power { VAEntrypointEncSliceLP } else { VAEntrypointEncSlice };
+        let packed_headers = query_packed_headers(&display, va_profile, entrypoint);
+        // A rate controller's quantizer and filters reach the frame header only through a
+        // packed one the driver rewrites (the module doc).
+        if packed_headers == libva::VA_ENC_PACKED_HEADER_NONE && bitrate_control != libva::VA_RC_CQP
+        {
+            return Err(StatelessBackendError::Other(anyhow::anyhow!(
+                "the driver takes no packed AV1 sequence and frame headers, so the frame header \
+                 cannot state the quantizer and filters its rate controller picks: it encodes \
+                 AV1 at constant quality only"
+            ))
+            .into());
+        }
+        let obu_size_bytes = query_obu_size_bytes(&display, va_profile, entrypoint);
+
+        let mut backend = VaapiBackend::new_with_packed_headers(
             display,
             va_profile,
             fourcc,
             coded_size,
             bitrate_control,
             low_power,
+            packed_headers,
         )?;
+        backend.set_obu_size_bytes(obu_size_bytes);
 
         Self::new_av1(backend, config, blocking_mode)
     }
 }
+
+#[cfg(test)]
+#[path = "vaapi_packing_tests.rs"]
+mod packing_tests;
 
 #[cfg(test)]
 mod tests {

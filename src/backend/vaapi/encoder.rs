@@ -275,12 +275,17 @@ where
     /// The mask of application-packed header types the driver expects
     /// (`VA_ENC_PACKED_HEADER_*`). `0` (`VA_ENC_PACKED_HEADER_NONE`) means the
     /// driver self-generates them; a non-zero value means the codec backend must submit the packed
-    /// parameter sets (and slice header). See [`crate::encoder::stateless::h264::vaapi`] and
-    /// [`crate::encoder::stateless::h265::vaapi`].
+    /// parameter sets (and slice header). See [`crate::encoder::stateless::h264::vaapi`],
+    /// [`crate::encoder::stateless::h265::vaapi`] and [`crate::encoder::stateless::av1::vaapi`].
     packed_headers: u32,
     /// Where [`Self::add_packed_header`] synthesizes each packed header. `vaCreateBuffer` copies
     /// it, so one buffer serves every header and steady-state encoding allocates none for them.
     packed_header: Vec<u8>,
+    /// AV1: how many bytes the `obu_size` of a packed frame header takes
+    /// (`VAConfigAttribEncAV1Ext2::obu_size_bytes_minus1 + 1`), a fixed length so the driver
+    /// rewrites the header's quantizer and filters in place. 0 for the other codecs. See
+    /// [`crate::encoder::stateless::av1::vaapi`].
+    obu_size_bytes: usize,
     scratch_pool: VaSurfacePool<()>,
     _phantom: PhantomData<(M, H)>,
 }
@@ -384,16 +389,29 @@ where
             coded_size,
             packed_headers,
             packed_header: Vec::new(),
+            obu_size_bytes: 0,
             _va_profile: va_profile,
             _phantom: Default::default(),
         })
     }
 
     /// The mask of application-packed header types the driver expects (see the
-    /// [`Self::packed_headers`] field). Both the H.264 and the HEVC backend read it
-    /// to decide which packed headers to synthesise.
+    /// [`Self::packed_headers`] field). The H.264, HEVC and AV1 backends read it to
+    /// decide which packed headers to synthesise.
     pub(crate) fn packed_headers(&self) -> u32 {
         self.packed_headers
+    }
+
+    /// The length of a packed AV1 frame header's `obu_size` (the [`Self::obu_size_bytes`]
+    /// field).
+    pub(crate) fn obu_size_bytes(&self) -> usize {
+        self.obu_size_bytes
+    }
+
+    /// Sets the length of a packed AV1 frame header's `obu_size`, the driver's
+    /// `VAConfigAttribEncAV1Ext2` choice the AV1 backend queried.
+    pub(crate) fn set_obu_size_bytes(&mut self, obu_size_bytes: usize) {
+        self.obu_size_bytes = obu_size_bytes;
     }
 
     pub(crate) fn context(&self) -> &Rc<Context> {
@@ -403,12 +421,12 @@ where
     /// Synthesize an application-packed header and queue it on `picture`: the
     /// `VAEncPackedHeaderParameterBuffer` + `VAEncPackedHeaderDataBuffer` pair.
     /// `synthesize` writes one complete Annex-B NAL unit (start code included)
-    /// with its emulation-prevention bytes in (`has_emulation_bytes`) and returns
-    /// the zero bits that complete its last byte: none for a NAL that ends
-    /// byte-aligned, some for one that ends mid-byte (an H.264 slice header, which
-    /// the driver continues with the slice data from the last bit stated). It
-    /// writes into the backend's [`Self::packed_header`] buffer, which
-    /// `vaCreateBuffer` copies.
+    /// with its emulation-prevention bytes in (`has_emulation_bytes`), or one AV1
+    /// OBU, and returns the zero bits that complete its last byte: none for a NAL
+    /// unit or OBU that ends byte-aligned, some for one that ends mid-byte (an H.264
+    /// slice header, which the driver continues with the slice data from the last
+    /// bit stated). It writes into the backend's [`Self::packed_header`] buffer,
+    /// which `vaCreateBuffer` copies.
     pub(crate) fn add_packed_header<P, E: std::fmt::Display>(
         &mut self,
         picture: &mut Picture<PictureNew, P>,

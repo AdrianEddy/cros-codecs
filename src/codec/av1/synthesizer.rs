@@ -96,9 +96,49 @@ impl From<std::io::Error> for SynthesizerError {
 
 pub type SynthesizerResult<T> = Result<T, SynthesizerError>;
 
+/// Where a frame header OBU states the syntax a VA-API driver's rate control rewrites in a
+/// packed frame header (`VAEncPictureParameterBufferAV1`'s `bit_offset_qindex`,
+/// `bit_offset_loopfilter_params`, `bit_offset_cdef_params`, `size_in_bits_cdef_params`,
+/// `byte_offset_frame_hdr_obu_size` and `size_in_bits_frame_hdr_obu`). Bit positions count
+/// from the OBU's first bit, its `obu_header()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameHeaderLayout {
+    /// The first bit of `base_q_idx`.
+    pub base_q_idx: u32,
+    /// The first bit of `loop_filter_params()`; 0 where the header has none (a coded lossless
+    /// frame, or one that allows intra block copy).
+    pub loop_filter_params: u32,
+    /// The first bit of `cdef_params()`; 0 where the header has none (CDEF off in the
+    /// sequence, as for no loop filter).
+    pub cdef_params: u32,
+    /// The length of `cdef_params()` in bits; 0 where the header has none.
+    pub cdef_params_size: u32,
+    /// The byte `obu_size` starts at.
+    pub obu_size_byte: u32,
+    /// The whole OBU in bits, its trailing bits included.
+    pub size_in_bits: u32,
+}
+
+impl FrameHeaderLayout {
+    /// The layout of a payload that starts `start` bits into its OBU: the syntax it has moved
+    /// by `start`, the syntax it lacks left at 0.
+    fn located(self, start: u32) -> Self {
+        let at = |bit: u32| if bit == 0 { 0 } else { bit + start };
+        Self {
+            base_q_idx: at(self.base_q_idx),
+            loop_filter_params: at(self.loop_filter_params),
+            cdef_params: at(self.cdef_params),
+            ..self
+        }
+    }
+}
+
 pub struct Synthesizer<'o, O: private::ObuStruct, W: Write> {
     writer: ObuWriter<W>,
     obu: &'o O,
+    /// Where the frame header's synthesis put the syntax [`FrameHeaderLayout`] names, counted
+    /// from the payload's first bit. Unused for the other OBUs.
+    layout: FrameHeaderLayout,
 }
 
 impl<'o, O, W> Synthesizer<'o, O, W>
@@ -107,7 +147,12 @@ where
     W: Write,
 {
     fn new(writer: W, obu: &'o O) -> Self {
-        Self { writer: ObuWriter::new(writer), obu }
+        Self { writer: ObuWriter::new(writer), obu, layout: FrameHeaderLayout::default() }
+    }
+
+    /// Where the next bit goes, counted from the synthesizer's first.
+    fn position(&self) -> SynthesizerResult<u32> {
+        Ok(u32::try_from(self.writer.position())?)
     }
 
     fn f<T: Into<u32>>(&mut self, bits: usize, value: T) -> SynthesizerResult<()> {
@@ -628,8 +673,22 @@ where
     pub fn synthesize(
         obu: &'o FrameHeaderObu,
         sequence: &'o SequenceHeaderObu,
-        mut writer: W,
+        writer: W,
     ) -> SynthesizerResult<()> {
+        Self::synthesize_with_layout(obu, sequence, 0, writer).map(|_| ())
+    }
+
+    /// [`Self::synthesize`], with `obu_size` (where the OBU has one) coded in exactly
+    /// `obu_size_bytes` bytes where that is not 0, and the [`FrameHeaderLayout`] of what it
+    /// wrote. A VA-API driver that rewrites a packed frame header's quantizer and filters
+    /// (`VAConfigAttribEncAV1Ext2::obu_size_bytes_minus1`) has the OBU's size field take a fixed
+    /// length, so the rewrite moves nothing ahead of it.
+    pub fn synthesize_with_layout(
+        obu: &'o FrameHeaderObu,
+        sequence: &'o SequenceHeaderObu,
+        obu_size_bytes: usize,
+        mut writer: W,
+    ) -> SynthesizerResult<FrameHeaderLayout> {
         let mut s = Synthesizer::new(&mut writer, obu);
 
         if obu.obu_header.obu_type != ObuType::FrameHeader {
@@ -637,25 +696,43 @@ where
         }
 
         s.obu_header(&obu.obu_header)?;
+        let obu_size_byte = s.position()? / 8;
 
         if !obu.obu_header.has_size_field {
             s.frame_header_obu(sequence)?;
             s.trailing_bits()?;
-            return Ok(());
+            let mut layout = s.layout.located(0);
+            layout.obu_size_byte = 0;
+            layout.size_in_bits = s.position()?;
+            return Ok(layout);
         }
 
         let mut buf = Vec::<u8>::new();
         let mut buffered = Synthesizer::new(&mut buf, obu);
         buffered.frame_header_obu(sequence)?;
         buffered.trailing_bits()?;
+        let payload = buffered.layout;
         drop(buffered);
 
-        s.obu_size(buf.len() as u32)?;
+        let size = u32::try_from(buf.len())?;
+        if obu_size_bytes == 0 {
+            s.obu_size(size)?;
+        } else {
+            // A `leb128()` takes at most 8 bytes of 7 bits each (4.10.5).
+            if obu_size_bytes > 8 || u64::from(size) >> (7 * obu_size_bytes) != 0 {
+                return Err(SynthesizerError::InvalidSyntaxElementValue("obu_size"));
+            }
+            s.writer.write_leb128(size, obu_size_bytes)?;
+        }
+        let payload_start = s.position()?;
         drop(s);
 
         writer.write_all(&buf)?;
 
-        Ok(())
+        let mut layout = payload.located(payload_start);
+        layout.obu_size_byte = obu_size_byte;
+        layout.size_in_bits = payload_start + size * 8;
+        Ok(layout)
     }
 
     /// Writes AV1 5.9.1. General frame header OBU syntax
@@ -1048,7 +1125,9 @@ where
             if !matches!(self.obu.loop_filter_params.loop_filter_level, [0, 0, _, _]) {
                 self.invalid_element_value("loop_filter_level")?;
             }
-            if self.obu.loop_filter_params.loop_filter_ref_deltas != [1, 0, 0, 0, 0, -1, -1, -1] {
+            // The deltas `setup_past_independence` leaves (7.20): INTRA_FRAME 1, GOLDEN_FRAME
+            // and the ALTREFs -1.
+            if self.obu.loop_filter_params.loop_filter_ref_deltas != [1, 0, 0, 0, -1, 0, -1, -1] {
                 self.invalid_element_value("loop_filter_ref_deltas")?;
             }
             if self.obu.loop_filter_params.loop_filter_mode_deltas != [0, 0] {
@@ -1057,11 +1136,13 @@ where
             return Ok(());
         }
 
+        self.layout.loop_filter_params = self.position()?;
         self.f(6, self.obu.loop_filter_params.loop_filter_level[0])?;
         self.f(6, self.obu.loop_filter_params.loop_filter_level[1])?;
+        // The chroma levels follow where either luma level is non-zero.
         if sequence.num_planes > 1
-            && self.obu.loop_filter_params.loop_filter_level[0] != 0
-            && self.obu.loop_filter_params.loop_filter_level[1] != 0
+            && (self.obu.loop_filter_params.loop_filter_level[0] != 0
+                || self.obu.loop_filter_params.loop_filter_level[1] != 0)
         {
             self.f(6, self.obu.loop_filter_params.loop_filter_level[2])?;
             self.f(6, self.obu.loop_filter_params.loop_filter_level[3])?;
@@ -1097,6 +1178,7 @@ where
 
     /// Writes AV1 5.9.12. Quantization params syntax
     fn quantization_params(&mut self, sequence: &'o SequenceHeaderObu) -> SynthesizerResult<()> {
+        self.layout.base_q_idx = self.position()?;
         self.f(8, self.obu.quantization_params.base_q_idx)?;
         self.read_delta_q(self.obu.quantization_params.delta_q_y_dc)?;
         if sequence.num_planes > 1 {
@@ -1314,6 +1396,7 @@ where
             return Ok(());
         }
 
+        let start = self.position()?;
         self.f(2, self.obu.cdef_params.cdef_damping - 3)?;
         self.f(2, self.obu.cdef_params.cdef_bits)?;
 
@@ -1339,6 +1422,8 @@ where
             }
         }
 
+        self.layout.cdef_params = start;
+        self.layout.cdef_params_size = self.position()? - start;
         Ok(())
     }
 

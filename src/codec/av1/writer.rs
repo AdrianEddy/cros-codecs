@@ -33,16 +33,27 @@ impl From<BitWriterError> for ObuWriterError {
 
 pub type ObuWriterResult<T> = std::result::Result<T, ObuWriterError>;
 
-pub struct ObuWriter<W: Write>(BitWriter<W>);
+pub struct ObuWriter<W: Write> {
+    writer: BitWriter<W>,
+    /// The bits written so far.
+    position: usize,
+}
 
 impl<W: Write> ObuWriter<W> {
     pub fn new(writer: W) -> Self {
-        Self(BitWriter::new(writer))
+        Self { writer: BitWriter::new(writer), position: 0 }
     }
 
     /// Writes fixed bit size integer. Corresponds to `f(n)` in AV1 spec defined in 4.10.2.
     pub fn write_f<T: Into<u32>>(&mut self, bits: usize, value: T) -> ObuWriterResult<usize> {
-        self.0.write_f(bits, value).map_err(ObuWriterError::BitWriterError)
+        let written = self.writer.write_f(bits, value).map_err(ObuWriterError::BitWriterError)?;
+        self.position += written;
+        Ok(written)
+    }
+
+    /// The bits written so far: where the next one goes, counted from the writer's first.
+    pub fn position(&self) -> usize {
+        self.position
     }
 
     /// Writes variable length unsigned n-bit number. Corresponds to `uvlc()` in AV1 spec
@@ -66,7 +77,7 @@ impl<W: Write> ObuWriter<W> {
         let mut value = value.to_le();
 
         for _ in 0..n {
-            self.write_f(4, value & 0xff)?;
+            self.write_f(8, value & 0xff)?;
             value >>= 8;
         }
 
@@ -77,6 +88,9 @@ impl<W: Write> ObuWriter<W> {
     /// Corresponds to `leb128()` in AV1 spec defined in 4.10.4.
     ///
     /// Note: Despite the name, the AV1 4.10.4 limits the value to [`u32::MAX`] = (1 << 32) - 1.
+    ///
+    /// It writes at least `min_bytes` bytes, padding a shorter value with continuation bytes
+    /// (a `leb128()` value may take more bytes than it needs).
     pub fn write_leb128<T: Into<u32>>(
         &mut self,
         value: T,
@@ -93,7 +107,8 @@ impl<W: Write> ObuWriter<W> {
         for _ in 0..8 {
             bytes += 1;
 
-            if value >= 0x7f || bytes < min_bytes {
+            // A byte holds 7 bits of the value: one above 0x7f needs another.
+            if value > 0x7f || bytes < min_bytes {
                 self.write_f(8, 0x80 | (value & 0x7f))?;
                 value >>= 7;
             } else {
@@ -102,7 +117,7 @@ impl<W: Write> ObuWriter<W> {
             }
         }
 
-        assert!(value < 0x7f);
+        assert!(value <= 0x7f);
 
         Ok(bytes)
     }
@@ -118,9 +133,13 @@ impl<W: Write> ObuWriter<W> {
     }
 
     pub fn aligned(&self) -> bool {
-        !self.0.has_data_pending()
+        !self.writer.has_data_pending()
     }
 }
+
+#[cfg(test)]
+#[path = "writer_leb128_tests.rs"]
+mod leb128_tests;
 
 #[cfg(test)]
 mod tests {

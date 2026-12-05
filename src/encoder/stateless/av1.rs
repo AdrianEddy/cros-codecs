@@ -32,6 +32,10 @@ pub mod vaapi;
 #[path = "av1/tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "av1/filter_tests.rs"]
+mod filter_tests;
+
 pub struct BackendRequest<P, R> {
     /// Current sequence's header OBU
     pub sequence: SequenceHeaderObu,
