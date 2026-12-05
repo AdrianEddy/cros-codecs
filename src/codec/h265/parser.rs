@@ -1305,10 +1305,17 @@ pub struct Pps {
     /// `row_height_minus1[ i ]`.
     pub uniform_spacing_flag: bool,
     /// `column_width_minus1[ i ]` plus 1 specifies the width of the i-th tile
-    /// column in units of CTBs.
+    /// column in units of CTBs, for the `num_tile_columns_minus1` columns
+    /// before the last (derived by equation 6-3 when `uniform_spacing_flag` is
+    /// set). The last column is the rest of the picture's width and is not
+    /// stored, as in VA-API's and Vulkan Video's picture parameters: a picture
+    /// has at most 20 tile columns.
     pub column_width_minus1: [u32; 19],
     /// `row_height_minus1[ i ]` plus 1 specifies the height of the i-th tile row
-    /// in units of CTBs.
+    /// in units of CTBs, for the `num_tile_rows_minus1` rows before the last
+    /// (derived by equation 6-4 when `uniform_spacing_flag` is set). The last
+    /// row is the rest of the picture's height and is not stored: a picture has
+    /// at most 22 tile rows.
     pub row_height_minus1: [u32; 21],
     /// When set, specifies that in-loop filtering operations may be performed
     /// across tile boundaries in pictures referring to the PPS.  When not set,
@@ -3493,6 +3500,29 @@ impl Parser {
         Ok(())
     }
 
+    /// Reads `column_width_minus1` or `row_height_minus1` into `sizes_minus1`,
+    /// one per tile column or row before the last, out of the picture's
+    /// `size_in_ctbs` CTBs. Each tile, the last included, is at least one CTB,
+    /// so a size that leaves the tiles after it none is an error (FFmpeg's
+    /// "Invalid tile widths" alike).
+    fn parse_tile_sizes(
+        sizes_minus1: &mut [u32],
+        size_in_ctbs: u32,
+        r: &mut BitReader,
+    ) -> Result<(), String> {
+        let num_sizes = sizes_minus1.len() as u32;
+        // `num_tile_columns_minus1` and `num_tile_rows_minus1` are less than the
+        // picture's size in CTBs, so `left` stays above the tiles still to come.
+        let mut left = size_in_ctbs;
+        for (i, size_minus1) in (0..).zip(sizes_minus1.iter_mut()) {
+            let tiles_after = num_sizes - i;
+            *size_minus1 = r.read_ue_max(left - tiles_after - 1)?;
+            left -= *size_minus1 + 1;
+        }
+
+        Ok(())
+    }
+
     /// Parse a PPS NALU.
     pub fn parse_pps(&mut self, nalu: &Nalu) -> Result<&Pps, String> {
         if !matches!(nalu.header.type_, NaluType::PpsNut) {
@@ -3604,41 +3634,43 @@ impl Parser {
         if pps.tiles_enabled_flag {
             pps.num_tile_columns_minus1 = r.read_ue_max(sps.pic_width_in_ctbs_y - 1)?;
             pps.num_tile_rows_minus1 = r.read_ue_max(sps.pic_height_in_ctbs_y - 1)?;
+            // MaxTileCols and MaxTileRows (Table A.8) are at most 20 and 22
+            // through level 6.2, and VA-API's, Vulkan Video's and DXVA's picture
+            // parameters state no more tiles (19 widths and 21 heights, the last
+            // tile's implied). FFmpeg's parser refuses more too.
+            if pps.num_tile_columns_minus1 > 19 || pps.num_tile_rows_minus1 > 21 {
+                return Err(format!(
+                    "Invalid tiles: {} columns and {} rows, at most 20 and 22",
+                    u32::from(pps.num_tile_columns_minus1) + 1,
+                    u32::from(pps.num_tile_rows_minus1) + 1
+                ));
+            }
+            let num_columns = usize::from(pps.num_tile_columns_minus1);
+            let num_rows = usize::from(pps.num_tile_rows_minus1);
             pps.uniform_spacing_flag = r.read_bit()?;
             if !pps.uniform_spacing_flag {
-                pps.column_width_minus1[usize::from(pps.num_tile_columns_minus1)] =
-                    sps.pic_width_in_ctbs_y - 1;
-
-                for i in 0..usize::from(pps.num_tile_columns_minus1) {
-                    pps.column_width_minus1[i] = r.read_ue_max(
-                        pps.column_width_minus1[usize::from(pps.num_tile_columns_minus1)] - 1,
-                    )?;
-                    pps.column_width_minus1[usize::from(pps.num_tile_columns_minus1)] -=
-                        pps.column_width_minus1[i] + 1;
-                }
-
-                pps.row_height_minus1[usize::from(pps.num_tile_rows_minus1)] =
-                    sps.pic_height_in_ctbs_y - 1;
-
-                for i in 0..usize::from(pps.num_tile_rows_minus1) {
-                    pps.row_height_minus1[i] = r.read_ue_max(
-                        pps.row_height_minus1[usize::from(pps.num_tile_rows_minus1)] - 1,
-                    )?;
-                    pps.row_height_minus1[usize::from(pps.num_tile_rows_minus1)] -=
-                        pps.row_height_minus1[i] + 1;
-                }
+                Self::parse_tile_sizes(
+                    &mut pps.column_width_minus1[..num_columns],
+                    sps.pic_width_in_ctbs_y,
+                    &mut r,
+                )?;
+                Self::parse_tile_sizes(
+                    &mut pps.row_height_minus1[..num_rows],
+                    sps.pic_height_in_ctbs_y,
+                    &mut r,
+                )?;
             } else {
                 let nrows = u32::from(pps.num_tile_rows_minus1) + 1;
                 let ncols = u32::from(pps.num_tile_columns_minus1) + 1;
 
-                for j in 0..ncols {
+                for j in 0..ncols - 1 {
                     pps.column_width_minus1[j as usize] = ((j + 1) * sps.pic_width_in_ctbs_y)
                         / ncols
                         - j * sps.pic_width_in_ctbs_y / ncols
                         - 1;
                 }
 
-                for j in 0..nrows {
+                for j in 0..nrows - 1 {
                     pps.row_height_minus1[j as usize] = ((j + 1) * sps.pic_height_in_ctbs_y)
                         / nrows
                         - j * sps.pic_height_in_ctbs_y / nrows
@@ -4296,6 +4328,10 @@ mod level_tests;
 #[cfg(test)]
 #[path = "visible_rectangle_tests.rs"]
 mod visible_rectangle_tests;
+
+#[cfg(test)]
+#[path = "tiles_tests.rs"]
+mod tiles_tests;
 
 #[cfg(test)]
 mod tests {

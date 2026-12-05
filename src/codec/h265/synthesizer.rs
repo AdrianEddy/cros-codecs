@@ -789,6 +789,10 @@ impl<'n, W: Write> Synthesizer<'n, Pps, W> {
         self.u(1, pps.entropy_coding_sync_enabled_flag)?;
 
         if pps.tiles_enabled_flag {
+            // At most 20 tile columns and 22 tile rows, as the parser takes them.
+            if pps.num_tile_columns_minus1 > 19 || pps.num_tile_rows_minus1 > 21 {
+                return Err(SynthesizerError::Unsupported);
+            }
             self.ue(pps.num_tile_columns_minus1)?;
             self.ue(pps.num_tile_rows_minus1)?;
             self.u(1, pps.uniform_spacing_flag)?;
