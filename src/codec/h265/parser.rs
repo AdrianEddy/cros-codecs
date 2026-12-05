@@ -1121,8 +1121,9 @@ pub struct PpsSccExtension {
     pub chroma_bit_depth_entry_minus8: u8,
     /// `pps_palette_predictor_initializer[ comp ][ i ]` specifies the value of
     /// the comp-th component of the i-th palette entry in the PPS that is used
-    /// to initialize the array PredictorPaletteEntries.
-    pub palette_predictor_initializer: [[u8; 128]; 3],
+    /// to initialize the array PredictorPaletteEntries. Each is as wide as its
+    /// component's entry bit depth, up to 16 bits.
+    pub palette_predictor_initializer: [[u16; 128]; 3],
 }
 
 impl Default for PpsSccExtension {
@@ -3125,9 +3126,19 @@ impl Parser {
                 r.read_ue_max(128 - u32::from(scc.palette_max_size))?;
             scc.palette_predictor_initializers_present_flag = r.read_bit()?;
             if scc.palette_predictor_initializers_present_flag {
-                let max =
-                    u32::from(scc.palette_max_size + scc.delta_palette_max_predictor_size - 1);
-                scc.num_palette_predictor_initializer_minus1 = r.read_ue_max(max)?;
+                // A palette of size 0 has no predictor initializers, and they
+                // number at most PaletteMaxPredictorSize, which the bounds above
+                // keep to 128.
+                if scc.palette_max_size == 0 {
+                    return Err(
+                        "Invalid SPS: palette predictor initializers for a palette of size 0"
+                            .into(),
+                    );
+                }
+                let palette_max_predictor_size = u32::from(scc.palette_max_size)
+                    + u32::from(scc.delta_palette_max_predictor_size);
+                scc.num_palette_predictor_initializer_minus1 =
+                    r.read_ue_max(palette_max_predictor_size - 1)?;
 
                 let num_comps = if sps.chroma_format_idc == 0 { 1 } else { 3 };
                 for comp in 0..num_comps {
@@ -3365,24 +3376,28 @@ impl Parser {
             Self::parse_vui_parameters(&mut sps, &mut r)?;
         }
 
+        // The flags and sps_extension_4bits come before the extensions they
+        // announce (7.3.2.2.1).
         sps.extension_present_flag = r.read_bit()?;
         if sps.extension_present_flag {
             sps.range_extension_flag = r.read_bit()?;
-            if sps.range_extension_flag {
-                Self::parse_sps_range_extension(&mut sps, &mut r)?;
-            }
-
             let multilayer_extension_flag = r.read_bit()?;
+            let three_d_extension_flag = r.read_bit()?;
+            sps.scc_extension_flag = r.read_bit()?;
+            r.skip_bits(4)?; // sps_extension_4bits
+
             if multilayer_extension_flag {
                 return Err("Multilayer extension not supported.".into());
             }
 
-            let three_d_extension_flag = r.read_bit()?;
             if three_d_extension_flag {
                 return Err("3D extension not supported.".into());
             }
 
-            sps.scc_extension_flag = r.read_bit()?;
+            if sps.range_extension_flag {
+                Self::parse_sps_range_extension(&mut sps, &mut r)?;
+            }
+
             if sps.scc_extension_flag {
                 Self::parse_sps_scc_extension(&mut sps, &mut r)?;
             }
@@ -3491,11 +3506,12 @@ impl Parser {
             }
         }
 
+        // Max(0, BitDepthY - 10) and Max(0, BitDepthC - 10) (7.4.3.3.2).
         let bit_depth_y = sps.bit_depth_luma_minus8 + 8;
-        let max = u32::from(std::cmp::max(0, bit_depth_y - 10));
+        let bit_depth_c = sps.bit_depth_chroma_minus8 + 8;
 
-        rext.log2_sao_offset_scale_luma = r.read_ue_max(max)?;
-        rext.log2_sao_offset_scale_chroma = r.read_ue_max(max)?;
+        rext.log2_sao_offset_scale_luma = r.read_ue_max(bit_depth_y.saturating_sub(10).into())?;
+        rext.log2_sao_offset_scale_chroma = r.read_ue_max(bit_depth_c.saturating_sub(10).into())?;
 
         Ok(())
     }
@@ -3712,30 +3728,31 @@ impl Parser {
         pps.log2_parallel_merge_level_minus2 = r.read_ue_max(sps.ctb_log2_size_y - 2)?;
         pps.slice_segment_header_extension_present_flag = r.read_bit()?;
 
+        // The flags and pps_extension_4bits come before the extensions they
+        // announce (7.3.2.3.1).
         pps.extension_present_flag = r.read_bit()?;
         if pps.extension_present_flag {
             pps.range_extension_flag = r.read_bit()?;
+            let multilayer_extension_flag = r.read_bit()?;
+            let three_d_extension_flag = r.read_bit()?;
+            pps.scc_extension_flag = r.read_bit()?;
+            r.skip_bits(4)?; // pps_extension_4bits
+
+            if multilayer_extension_flag {
+                return Err("Multilayer extension is not supported".into());
+            }
+
+            if three_d_extension_flag {
+                return Err("3D extension is not supported".into());
+            }
 
             if pps.range_extension_flag {
                 Self::parse_pps_range_extension(&mut pps, sps, &mut r)?;
             }
 
-            let multilayer_extension_flag = r.read_bit()?;
-            if multilayer_extension_flag {
-                return Err("Multilayer extension is not supported".into());
-            }
-
-            let three_d_extension_flag = r.read_bit()?;
-            if three_d_extension_flag {
-                return Err("3D extension is not supported".into());
-            }
-
-            pps.scc_extension_flag = r.read_bit()?;
             if pps.scc_extension_flag {
                 Self::parse_pps_scc_extension(&mut pps, sps, &mut r)?;
             }
-
-            r.skip_bits(4)?; // pps_extension_4bits
         }
 
         log::debug!("Parsed PPS({}), NAL size was {}", pps.pic_parameter_set_id, nalu.size);
@@ -4332,6 +4349,10 @@ mod visible_rectangle_tests;
 #[cfg(test)]
 #[path = "tiles_tests.rs"]
 mod tiles_tests;
+
+#[cfg(test)]
+#[path = "extension_tests.rs"]
+mod extension_tests;
 
 #[cfg(test)]
 mod tests {

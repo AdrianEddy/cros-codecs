@@ -704,20 +704,22 @@ impl<'n, W: Write> Synthesizer<'n, Sps, W> {
             self.vui_parameters(&sps.vui_parameters, sps.max_sub_layers_minus1)?;
         }
 
+        // The flags and sps_extension_4bits come before the extensions they
+        // announce (7.3.2.2.1).
         self.u(1, sps.extension_present_flag)?;
         if sps.extension_present_flag {
-            self.u(1, sps.range_extension_flag)?;
-            if sps.range_extension_flag {
-                self.sps_range_extension(&sps.range_extension)?;
+            if sps.scc_extension_flag {
+                return Err(SynthesizerError::Unsupported);
             }
+            self.u(1, sps.range_extension_flag)?;
             // sps_multilayer_extension_flag / sps_3d_extension_flag: unsupported.
             self.u(1, false)?;
             self.u(1, false)?;
             self.u(1, sps.scc_extension_flag)?;
-            if sps.scc_extension_flag {
-                return Err(SynthesizerError::Unsupported);
-            }
             self.u(4, /* sps_extension_4bits */ 0u32)?;
+            if sps.range_extension_flag {
+                self.sps_range_extension(&sps.range_extension)?;
+            }
         }
 
         Ok(())
@@ -827,20 +829,22 @@ impl<'n, W: Write> Synthesizer<'n, Pps, W> {
         self.ue(pps.log2_parallel_merge_level_minus2)?;
         self.u(1, pps.slice_segment_header_extension_present_flag)?;
 
+        // The flags and pps_extension_4bits come before the extensions they
+        // announce (7.3.2.3.1).
         self.u(1, pps.extension_present_flag)?;
         if pps.extension_present_flag {
-            self.u(1, pps.range_extension_flag)?;
-            if pps.range_extension_flag {
-                self.pps_range_extension(&pps.range_extension, pps.transform_skip_enabled_flag)?;
+            if pps.scc_extension_flag {
+                return Err(SynthesizerError::Unsupported);
             }
+            self.u(1, pps.range_extension_flag)?;
             // pps_multilayer_extension_flag / pps_3d_extension_flag: unsupported.
             self.u(1, false)?;
             self.u(1, false)?;
             self.u(1, pps.scc_extension_flag)?;
-            if pps.scc_extension_flag {
-                return Err(SynthesizerError::Unsupported);
-            }
             self.u(4, /* pps_extension_4bits */ 0u32)?;
+            if pps.range_extension_flag {
+                self.pps_range_extension(&pps.range_extension, pps.transform_skip_enabled_flag)?;
+            }
         }
 
         Ok(())

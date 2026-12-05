@@ -379,10 +379,7 @@ fn build_picture_scc(sps: &Sps, pps: &Pps) -> anyhow::Result<BufferType> {
 
     let (predictor_palette_entries, predictor_palette_size) =
         if pps_scc.palette_predictor_initializers_present_flag {
-            (
-                pps_scc.palette_predictor_initializer.map(|outer| outer.map(u16::from)),
-                pps_scc.num_palette_predictor_initializers,
-            )
+            (pps_scc.palette_predictor_initializer, pps_scc.num_palette_predictor_initializers)
         } else if sps_scc.palette_predictor_initializers_present_flag {
             (
                 sps_scc.palette_predictor_initializer.map(|outer| outer.map(|inner| inner as u16)),
