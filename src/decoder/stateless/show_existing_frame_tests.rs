@@ -84,7 +84,7 @@ impl StatelessVp9DecoderBackend for HostBackend {
         _bitstream: &[u8],
         _segmentation: &[Segmentation; MAX_SEGMENTS],
     ) -> StatelessBackendResult<HostHandle> {
-        Ok(self.submit(picture))
+        self.submit(picture)
     }
 }
 
@@ -126,7 +126,7 @@ impl StatelessAV1DecoderBackend for HostBackend {
     }
 
     fn submit_picture(&mut self, picture: PendingPicture) -> StatelessBackendResult<HostHandle> {
-        Ok(self.submit(picture))
+        self.submit(picture)
     }
 }
 

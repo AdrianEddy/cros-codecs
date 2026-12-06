@@ -503,6 +503,9 @@ where
 }
 
 #[cfg(test)]
+mod failed_submit_flush_tests;
+
+#[cfg(test)]
 mod host_backend;
 
 #[cfg(test)]

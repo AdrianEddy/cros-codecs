@@ -90,7 +90,7 @@ impl StatelessH264DecoderBackend for HostBackend {
     }
 
     fn submit_picture(&mut self, picture: PendingPicture) -> StatelessBackendResult<HostHandle> {
-        Ok(self.submit(picture))
+        self.submit(picture)
     }
 }
 

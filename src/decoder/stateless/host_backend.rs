@@ -6,7 +6,9 @@
 //! nothing, numbers the pictures it is asked to decode, records the timestamp
 //! each was decoded under, and hands out handles that say which picture they
 //! show. Each codec's backend trait is implemented beside the tests that drive
-//! it (`show_existing_frame_tests` for AV1 and VP9, `h264::mvc_tests`).
+//! it (`show_existing_frame_tests` for AV1 and VP9, `h264::mvc_tests`,
+//! `h265::forget_stream_tests`). Asked to, it fails one submit
+//! ([`HostBackend::fail_next_submit`]).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -15,6 +17,8 @@ use std::sync::Arc;
 use crate::decoder::stateless::DecodeError;
 use crate::decoder::stateless::NewPictureError;
 use crate::decoder::stateless::NewPictureResult;
+use crate::decoder::stateless::StatelessBackendError;
+use crate::decoder::stateless::StatelessBackendResult;
 use crate::decoder::stateless::StatelessCodec;
 use crate::decoder::stateless::StatelessDecoder;
 use crate::decoder::stateless::StatelessDecoderBackend;
@@ -145,6 +149,8 @@ pub(super) struct PendingPicture {
 pub(super) struct HostBackend {
     stream_info: Option<StreamInfo>,
     decoded: Cell<usize>,
+    /// Whether the next submit fails ([`Self::fail_next_submit`]).
+    fail_next_submit: Cell<bool>,
 }
 
 impl HostBackend {
@@ -168,17 +174,36 @@ impl HostBackend {
         Ok(PendingPicture { timestamp, frame })
     }
 
-    pub(super) fn submit(&self, picture: PendingPicture) -> HostHandle {
+    /// Number the picture and hand out its handle, unless this submit was asked
+    /// to fail ([`Self::fail_next_submit`]): then the picture is dropped, as a
+    /// hardware backend whose driver refused the decode drops it, and the
+    /// submit answers an error.
+    pub(super) fn submit(&self, picture: PendingPicture) -> StatelessBackendResult<HostHandle> {
+        if self.fail_next_submit.replace(false) {
+            return Err(StatelessBackendError::Other(anyhow::anyhow!(
+                "the host backend failed this submit, as asked"
+            )));
+        }
         let index = self.decoded.get();
         self.decoded.set(index + 1);
-        HostHandle {
+        Ok(HostHandle {
             picture: Rc::new(HostPicture {
                 index,
                 decoded_at: picture.timestamp,
                 frame: Arc::new(picture.frame),
             }),
             timestamp: picture.timestamp,
-        }
+        })
+    }
+
+    /// Fail the next submit, once.
+    pub(super) fn fail_next_submit(&self) {
+        self.fail_next_submit.set(true);
+    }
+
+    /// How many pictures the backend decoded: its submits that went through.
+    pub(super) fn submitted(&self) -> usize {
+        self.decoded.get()
     }
 }
 
