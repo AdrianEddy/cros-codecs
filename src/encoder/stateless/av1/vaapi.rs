@@ -89,6 +89,7 @@ use crate::encoder::stateless::ReadyPromise;
 use crate::encoder::stateless::StatelessBackendError;
 use crate::encoder::stateless::StatelessBackendResult;
 use crate::encoder::stateless::StatelessEncoder;
+use crate::encoder::stateless::StatelessEncoderBackendImport;
 use crate::encoder::stateless::StatelessVideoEncoderBackend;
 use crate::encoder::EncodeResult;
 use crate::encoder::RateControl;
@@ -775,7 +776,34 @@ fn temporal_delimiter_header() -> ObuHeader {
 impl<V: VideoFrame>
     StatelessEncoder<AV1, V, VaapiBackend<V::MemDescriptor, Surface<V::MemDescriptor>>>
 {
+    /// An encoder of `V` frames, each imported as a surface of `display` for its encode
+    /// ([`VideoFrame::to_native_handle`]): [`Self::new_vaapi_generic`] over `V`.
     pub fn new_vaapi(
+        display: Rc<libva::Display>,
+        config: EncoderConfig,
+        fourcc: Fourcc,
+        coded_size: Resolution,
+        low_power: bool,
+        blocking_mode: BlockingMode,
+    ) -> EncodeResult<Self> {
+        Self::new_vaapi_generic(display, config, fourcc, coded_size, low_power, blocking_mode)
+    }
+}
+
+impl<Handle, M, H> StatelessEncoder<AV1, Handle, VaapiBackend<M, H>>
+where
+    M: SurfaceMemoryDescriptor,
+    H: std::borrow::Borrow<Surface<M>> + 'static,
+    VaapiBackend<M, H>: StatelessEncoderBackendImport<Handle, H>,
+{
+    /// An encoder over VA-API on `display` whose inputs are `Handle`s its backend imports
+    /// ([`StatelessEncoderBackendImport`]). With `Handle` the backend's own picture type `H`, a
+    /// surface of `display` that borrows as one (`Rc<Surface<M>>`, a pooled surface), the
+    /// import passes the handle through as it is: a caller that writes its frames into
+    /// surfaces of the encoder's display encodes from them with no export and re-import, as
+    /// FFmpeg's `vaapi_encode` and GStreamer's `va` encoders encode from their pools'
+    /// surfaces.
+    pub fn new_vaapi_generic(
         display: Rc<libva::Display>,
         config: EncoderConfig,
         fourcc: Fourcc,
