@@ -333,7 +333,29 @@ impl<'a> Drop for DmaMapping<'a> {
 #[derive(Debug)]
 pub struct GenericDmaVideoFrame {
     dma_handles: Vec<File>,
+    /// The size of each of `dma_handles`' buffers, in bytes, as the kernel stated it when the
+    /// frame was made ([`Self::new`]): a DMA-BUF keeps its size for its life, so nothing asks
+    /// again, and nothing that reads one (a plane's size, the VA-API import's descriptor, a V4L2
+    /// plane) can meet a descriptor the kernel states no size for.
+    buffer_sizes: Vec<usize>,
     layout: FrameLayout,
+}
+
+/// Why [`GenericDmaVideoFrame::new`] made no frame.
+#[derive(Debug, thiserror::Error)]
+pub enum GenericDmaVideoFrameError {
+    /// The kernel stated no size for one of the frame's DMA-BUF descriptors: its `fstat`
+    /// failed. `index` is the descriptor's place among the frame's, `source` the call's error.
+    #[error("DMA-BUF descriptor {index} of the frame: its size could not be read: {source}")]
+    Stat {
+        index: usize,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The layout does not fit the frame's buffers: a plane's pitch or size is short of what
+    /// its format needs at the frame's resolution.
+    #[error("{0}")]
+    Layout(String),
 }
 
 impl Clone for GenericDmaVideoFrame {
@@ -344,12 +366,34 @@ impl Clone for GenericDmaVideoFrame {
 }
 
 impl GenericDmaVideoFrame {
+    /// A frame over the DMA-BUF descriptors `dma_handles`, laid out as `layout`. Each
+    /// descriptor's size is read once, here: a descriptor the kernel states no size for is
+    /// refused ([`GenericDmaVideoFrameError::Stat`]), as is a layout the buffers cannot hold
+    /// ([`GenericDmaVideoFrameError::Layout`]).
     pub fn new(
         dma_handles: Vec<File>,
         layout: FrameLayout,
-    ) -> Result<GenericDmaVideoFrame, String> {
-        let ret = GenericDmaVideoFrame { dma_handles: dma_handles, layout: layout };
-        ret.validate_frame()?;
+    ) -> Result<GenericDmaVideoFrame, GenericDmaVideoFrameError> {
+        Self::with_sizes_from(dma_handles, layout, |file| file.metadata().map(|m| m.len()))
+    }
+
+    /// [`Self::new`], each descriptor's size read by `size_of` (`fstat` in `new`).
+    fn with_sizes_from(
+        dma_handles: Vec<File>,
+        layout: FrameLayout,
+        mut size_of: impl FnMut(&File) -> std::io::Result<u64>,
+    ) -> Result<GenericDmaVideoFrame, GenericDmaVideoFrameError> {
+        let buffer_sizes = dma_handles
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                size_of(file)
+                    .map(|size| size as usize)
+                    .map_err(|source| GenericDmaVideoFrameError::Stat { index, source })
+            })
+            .collect::<Result<_, _>>()?;
+        let ret = GenericDmaVideoFrame { dma_handles, buffer_sizes, layout };
+        ret.validate_frame().map_err(GenericDmaVideoFrameError::Layout)?;
         Ok(ret)
     }
 
@@ -360,13 +404,12 @@ impl GenericDmaVideoFrame {
 
         if self.dma_handles.len() == 1 {
             if index == self.num_planes() - 1 {
-                let total_size = self.dma_handles[0].metadata().unwrap().len() as usize;
-                total_size - self.layout.planes[index].offset
+                self.buffer_sizes[0] - self.layout.planes[index].offset
             } else {
                 self.layout.planes[index + 1].offset - self.layout.planes[index].offset
             }
         } else {
-            self.dma_handles[index].metadata().unwrap().len() as usize
+            self.buffer_sizes[index]
         }
     }
 
@@ -386,7 +429,11 @@ impl GenericDmaVideoFrame {
     pub fn try_clone(&self) -> std::io::Result<Self> {
         let dma_handles =
             self.dma_handles.iter().map(File::try_clone).collect::<std::io::Result<_>>()?;
-        Ok(Self { dma_handles, layout: self.layout.clone() })
+        Ok(Self {
+            dma_handles,
+            buffer_sizes: self.buffer_sizes.clone(),
+            layout: self.layout.clone(),
+        })
     }
 
     fn map_helper(&self, is_writable: bool) -> Result<DmaMapping, String> {
@@ -410,12 +457,10 @@ impl ExternalBufferDescriptor for GenericDmaVideoFrame {
     type DescriptorAttribute = VADRMPRIMESurfaceDescriptor;
 
     fn va_surface_attribute(&mut self) -> Self::DescriptorAttribute {
-        let objects = self
-            .dma_handles
-            .iter()
-            .map(|fd| VADRMPRIMESurfaceDescriptorObject {
+        let objects = zip(&self.dma_handles, &self.buffer_sizes)
+            .map(|(fd, size)| VADRMPRIMESurfaceDescriptorObject {
                 fd: fd.as_raw_fd(),
-                size: fd.metadata().unwrap().len() as u32,
+                size: *size as u32,
                 drm_format_modifier: self.layout.format.1,
             })
             .chain(std::iter::repeat(Default::default()))
@@ -514,7 +559,7 @@ impl VideoFrame for GenericDmaVideoFrame {
     fn fill_v4l2_plane(&self, index: usize, plane: &mut v4l2_plane) {
         if self.dma_handles.len() == 1 {
             plane.m.fd = self.dma_handles[0].as_raw_fd();
-            plane.length = self.dma_handles[0].metadata().unwrap().len() as u32;
+            plane.length = self.buffer_sizes[0] as u32;
         } else {
             plane.m.fd = self.dma_handles[index].as_raw_fd();
             plane.length = self.get_single_plane_size(index) as u32;

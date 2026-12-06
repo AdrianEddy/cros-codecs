@@ -255,6 +255,7 @@ impl GbmVideoFrame {
                 planes: planes,
             },
         )
+        .map_err(|e| e.to_string())
     }
 }
 

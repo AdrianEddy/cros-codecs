@@ -3,8 +3,10 @@
 // found in the LICENSE file.
 
 //! [`GenericDmaVideoFrame::try_clone`], and the `Clone` impl over it: the copy owns
-//! duplicates of the frame's descriptors, each close-on-exec. Host tests: a plain file
-//! stands in for the DMA-BUF.
+//! duplicates of the frame's descriptors, each close-on-exec. [`GenericDmaVideoFrame::new`]
+//! reads each descriptor's size once, refusing typed a descriptor whose size it cannot read,
+//! and the VA-API import's descriptor states those sizes. Host tests: a plain file stands in
+//! for the DMA-BUF.
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -13,27 +15,82 @@ use std::os::unix::fs::MetadataExt;
 use nix::libc;
 
 use super::GenericDmaVideoFrame;
+use super::GenericDmaVideoFrameError;
 use crate::Fourcc;
 use crate::FrameLayout;
 use crate::PlaneLayout;
 use crate::Resolution;
 
-/// A 64x64 NV12 frame over one file of `name` in the temporary directory, holding
-/// both planes (unlinked once open).
-fn nv12_frame(name: &str) -> GenericDmaVideoFrame {
+/// A file of `len` bytes named after `name` in the temporary directory (unlinked once open).
+fn buffer(name: &str, len: u64) -> File {
     let path = std::env::temp_dir().join(format!("cros-codecs-{name}-{}", std::process::id()));
     let file = File::options().read(true).write(true).create_new(true).open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
-    file.set_len(64 * 64 * 3 / 2).unwrap();
-    let layout = FrameLayout {
+    file.set_len(len).unwrap();
+    file
+}
+
+/// A 64x64 NV12 layout, its planes in buffers `luma` and `chroma`.
+fn nv12_layout(luma: usize, chroma: usize) -> FrameLayout {
+    let chroma_offset = if chroma == luma { 64 * 64 } else { 0 };
+    FrameLayout {
         format: (Fourcc::from(b"NV12"), 0),
         size: Resolution { width: 64, height: 64 },
         planes: vec![
-            PlaneLayout { buffer_index: 0, offset: 0, stride: 64 },
-            PlaneLayout { buffer_index: 0, offset: 64 * 64, stride: 64 },
+            PlaneLayout { buffer_index: luma, offset: 0, stride: 64 },
+            PlaneLayout { buffer_index: chroma, offset: chroma_offset, stride: 64 },
         ],
-    };
-    GenericDmaVideoFrame::new(vec![file], layout).unwrap()
+    }
+}
+
+/// A 64x64 NV12 frame over one file of `name` in the temporary directory, holding
+/// both planes.
+fn nv12_frame(name: &str) -> GenericDmaVideoFrame {
+    GenericDmaVideoFrame::new(vec![buffer(name, 64 * 64 * 3 / 2)], nv12_layout(0, 0)).unwrap()
+}
+
+/// A frame whose second descriptor's size cannot be read (its `fstat` fails, here with
+/// `ENOMEM`, a kernel out of memory) is refused, naming that descriptor and keeping the
+/// call's error, where reading the size panicked.
+#[test]
+fn a_descriptor_whose_size_cannot_be_read_is_refused() {
+    let files = vec![buffer("stat-luma", 64 * 64), buffer("stat-chroma", 64 * 32)];
+    let mut asked = 0;
+    let refused = GenericDmaVideoFrame::with_sizes_from(files, nv12_layout(0, 1), |file| {
+        asked += 1;
+        if asked == 2 {
+            Err(std::io::Error::from_raw_os_error(libc::ENOMEM))
+        } else {
+            file.metadata().map(|m| m.len())
+        }
+    });
+    match refused {
+        Err(GenericDmaVideoFrameError::Stat { index, source }) => {
+            assert_eq!(index, 1, "the descriptor whose size could not be read");
+            assert_eq!(source.raw_os_error(), Some(libc::ENOMEM), "the call's own error");
+        }
+        Err(other) => panic!("a refusal of its own, got {other}"),
+        Ok(_) => panic!("a frame whose descriptor's size cannot be read is refused"),
+    }
+    let layout = GenericDmaVideoFrame::new(vec![buffer("short", 64 * 64)], nv12_layout(0, 0));
+    assert!(
+        matches!(layout, Err(GenericDmaVideoFrameError::Layout(_))),
+        "a buffer too small for its layout is the layout's refusal"
+    );
+}
+
+/// The VA-API import's descriptor states each buffer's size as the frame read it.
+#[cfg(feature = "vaapi")]
+#[test]
+fn the_va_import_states_each_buffer_s_size() {
+    use libva::ExternalBufferDescriptor;
+
+    let files = vec![buffer("va-luma", 64 * 64 + 7), buffer("va-chroma", 64 * 32 + 9)];
+    let mut frame = GenericDmaVideoFrame::new(files, nv12_layout(0, 1)).unwrap();
+    let descriptor = frame.va_surface_attribute();
+    assert_eq!(descriptor.num_objects, 2);
+    assert_eq!(descriptor.objects[0].size, 64 * 64 + 7);
+    assert_eq!(descriptor.objects[1].size, 64 * 32 + 9);
 }
 
 /// Whether `file`'s descriptor is closed on exec.
