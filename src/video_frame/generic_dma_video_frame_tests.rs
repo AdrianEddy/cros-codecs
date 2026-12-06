@@ -5,8 +5,8 @@
 //! [`GenericDmaVideoFrame::try_clone`], and the `Clone` impl over it: the copy owns
 //! duplicates of the frame's descriptors, each close-on-exec. [`GenericDmaVideoFrame::new`]
 //! reads each descriptor's size once, refusing typed a descriptor whose size it cannot read,
-//! and the VA-API import's descriptor states those sizes. Host tests: a plain file stands in
-//! for the DMA-BUF.
+//! and a layout its readers cannot follow, and the VA-API import's descriptor states those
+//! sizes. Host tests: a plain file stands in for the DMA-BUF.
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -16,6 +16,7 @@ use nix::libc;
 
 use super::GenericDmaVideoFrame;
 use super::GenericDmaVideoFrameError;
+use crate::video_frame::VideoFrame;
 use crate::Fourcc;
 use crate::FrameLayout;
 use crate::PlaneLayout;
@@ -77,6 +78,86 @@ fn a_descriptor_whose_size_cannot_be_read_is_refused() {
         matches!(layout, Err(GenericDmaVideoFrameError::Layout(_))),
         "a buffer too small for its layout is the layout's refusal"
     );
+}
+
+/// A layout the frame's readers cannot follow is the layout's refusal, where `new` panicked
+/// (a size subtracted below zero, a buffer indexed past the frame's) or took it.
+#[test]
+fn a_layout_the_frame_cannot_follow_is_refused() {
+    let mut descending = nv12_layout(0, 0);
+    descending.planes[0].offset = 64 * 64;
+    descending.planes[1].offset = 0;
+    let i420_over_two = FrameLayout {
+        format: (Fourcc::from(b"I420"), 0),
+        size: Resolution { width: 64, height: 64 },
+        planes: vec![
+            PlaneLayout { buffer_index: 0, offset: 0, stride: 64 },
+            PlaneLayout { buffer_index: 1, offset: 0, stride: 32 },
+            PlaneLayout { buffer_index: 1, offset: 32 * 32, stride: 32 },
+        ],
+    };
+    let mut chroma_past_its_buffer = nv12_layout(0, 1);
+    chroma_past_its_buffer.planes[1].offset = 64 * 32 + 1;
+    let cases = [
+        (
+            "NV12's chroma at byte 4096 of a 4095-byte buffer",
+            vec![buffer("past-end", 64 * 64 - 1)],
+            nv12_layout(0, 0),
+        ),
+        (
+            "offsets that go down in one buffer",
+            vec![buffer("descending", 64 * 64 * 3 / 2)],
+            descending,
+        ),
+        (
+            "three planes over two buffers",
+            vec![buffer("i420-luma", 64 * 64), buffer("i420-chroma", 32 * 32 * 2)],
+            i420_over_two,
+        ),
+        (
+            "a plane past the end of its own buffer",
+            vec![buffer("own-luma", 64 * 64), buffer("own-chroma", 64 * 32)],
+            chroma_past_its_buffer,
+        ),
+        (
+            "a plane in a buffer the frame does not have",
+            vec![buffer("missing", 64 * 64 * 3 / 2)],
+            nv12_layout(0, 1),
+        ),
+        ("no buffer", vec![], nv12_layout(0, 0)),
+    ];
+    for (what, files, layout) in cases {
+        let made = GenericDmaVideoFrame::new(files, layout);
+        assert!(matches!(made, Err(GenericDmaVideoFrameError::Layout(_))), "{what}: {made:?}");
+    }
+}
+
+/// A plane of its own buffer has the room from its offset to the buffer's end: two
+/// descriptors of one allocation, the chroma at its offset in the second, make a frame whose
+/// luma has the whole allocation and whose chroma its last 2048 bytes, and a chroma 16 bytes
+/// into a buffer of exactly its size is short of it, the refusal naming the plane.
+#[test]
+fn a_plane_of_its_own_buffer_has_the_room_from_its_offset() {
+    let allocation = buffer("one-allocation", 64 * 64 * 3 / 2);
+    let mut layout = nv12_layout(0, 1);
+    layout.planes[1].offset = 64 * 64;
+    let frame =
+        GenericDmaVideoFrame::new(vec![allocation.try_clone().unwrap(), allocation], layout)
+            .expect("one allocation's two descriptors, a plane each at its offset");
+    assert_eq!(frame.get_plane_size(), [64 * 64 * 3 / 2, 64 * 32]);
+
+    let mut layout = nv12_layout(0, 1);
+    layout.planes[1].offset = 16;
+    let short = GenericDmaVideoFrame::new(
+        vec![buffer("short-luma", 64 * 64), buffer("short-chroma", 64 * 32)],
+        layout,
+    );
+    match short {
+        Err(GenericDmaVideoFrameError::Layout(why)) => {
+            assert_eq!(why, "Size of plane 1 is insufficient to accommodate format!")
+        }
+        other => panic!("a chroma short of its buffer's room is the layout's refusal: {other:?}"),
+    }
 }
 
 /// The VA-API import's descriptor states each buffer's size as the frame read it.

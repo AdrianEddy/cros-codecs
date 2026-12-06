@@ -352,8 +352,10 @@ pub enum GenericDmaVideoFrameError {
         #[source]
         source: std::io::Error,
     },
-    /// The layout does not fit the frame's buffers: a plane's pitch or size is short of what
-    /// its format needs at the frame's resolution.
+    /// The layout does not fit the frame's buffers: no plane or no buffer, a plane in a buffer
+    /// the frame does not have or starting past its buffer's end, the planes of one buffer at
+    /// offsets that go down, several buffers without plane `i` in buffer `i`, or a plane's
+    /// pitch or size short of what its format needs at the frame's resolution.
     #[error("{0}")]
     Layout(String),
 }
@@ -369,7 +371,10 @@ impl GenericDmaVideoFrame {
     /// A frame over the DMA-BUF descriptors `dma_handles`, laid out as `layout`. Each
     /// descriptor's size is read once, here: a descriptor the kernel states no size for is
     /// refused ([`GenericDmaVideoFrameError::Stat`]), as is a layout the buffers cannot hold
-    /// ([`GenericDmaVideoFrameError::Layout`]).
+    /// ([`GenericDmaVideoFrameError::Layout`]). A layout is one buffer holding every plane at
+    /// offsets that do not go down, or one buffer a plane, plane `i` in buffer `i` from its
+    /// offset to the buffer's end; each plane starts inside its buffer, with the pitch and size
+    /// its format needs.
     pub fn new(
         dma_handles: Vec<File>,
         layout: FrameLayout,
@@ -393,8 +398,62 @@ impl GenericDmaVideoFrame {
             })
             .collect::<Result<_, _>>()?;
         let ret = GenericDmaVideoFrame { dma_handles, buffer_sizes, layout };
-        ret.validate_frame().map_err(GenericDmaVideoFrameError::Layout)?;
+        ret.check_planes()
+            .and_then(|()| ret.validate_frame())
+            .map_err(GenericDmaVideoFrameError::Layout)?;
         Ok(ret)
+    }
+
+    /// Refuses a layout the frame's readers cannot follow. Each of them (a plane's size, the
+    /// mapping, the VA-API import's descriptor, a V4L2 plane) takes one buffer holding every
+    /// plane at offsets that do not go down, or one buffer a plane, plane `i` in buffer `i`,
+    /// and each plane starting inside its buffer. The layout and the sizes are the frame's for
+    /// its life, so checked once, here, no reader indexes past the buffers or subtracts below
+    /// zero.
+    fn check_planes(&self) -> Result<(), String> {
+        let (planes, sizes) = (&self.layout.planes, &self.buffer_sizes);
+        if planes.is_empty() || sizes.is_empty() {
+            return Err(format!(
+                "A frame of {} planes over {} buffers holds no picture!",
+                planes.len(),
+                sizes.len()
+            ));
+        }
+        if sizes.len() > 1
+            && (sizes.len() != planes.len()
+                || planes.iter().enumerate().any(|(i, plane)| plane.buffer_index != i))
+        {
+            return Err(format!(
+                "{} planes over {} buffers: a frame over several buffers holds plane i in buffer i!",
+                planes.len(),
+                sizes.len()
+            ));
+        }
+        for (i, plane) in planes.iter().enumerate() {
+            let Some(&size) = sizes.get(plane.buffer_index) else {
+                return Err(format!(
+                    "Plane {i} is in buffer {}, which the frame does not have (it has {})!",
+                    plane.buffer_index,
+                    sizes.len()
+                ));
+            };
+            if plane.offset > size {
+                return Err(format!(
+                    "Plane {i} starts at byte {} of buffer {}, past its {size} bytes!",
+                    plane.offset, plane.buffer_index
+                ));
+            }
+            if sizes.len() == 1 && i > 0 && plane.offset < planes[i - 1].offset {
+                return Err(format!(
+                    "Plane {i} starts at byte {}, before plane {} (byte {}): the planes of one \
+                     buffer go up!",
+                    plane.offset,
+                    i - 1,
+                    planes[i - 1].offset
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn get_single_plane_size(&self, index: usize) -> usize {
@@ -402,6 +461,7 @@ impl GenericDmaVideoFrame {
             panic!("Invalid plane index {index}!");
         }
 
+        // `check_planes` keeps each subtraction in range.
         if self.dma_handles.len() == 1 {
             if index == self.num_planes() - 1 {
                 self.buffer_sizes[0] - self.layout.planes[index].offset
@@ -409,7 +469,10 @@ impl GenericDmaVideoFrame {
                 self.layout.planes[index + 1].offset - self.layout.planes[index].offset
             }
         } else {
-            self.buffer_sizes[index]
+            // From the plane's offset to its buffer's end: a plane of its own buffer need not
+            // start at its first byte (descriptors of one allocation, one a plane, each plane
+            // at its offset in it).
+            self.buffer_sizes[index] - self.layout.planes[index].offset
         }
     }
 
@@ -561,8 +624,9 @@ impl VideoFrame for GenericDmaVideoFrame {
             plane.m.fd = self.dma_handles[0].as_raw_fd();
             plane.length = self.buffer_sizes[0] as u32;
         } else {
+            // The whole buffer, as above: `data_offset` says where the plane starts in it.
             plane.m.fd = self.dma_handles[index].as_raw_fd();
-            plane.length = self.get_single_plane_size(index) as u32;
+            plane.length = self.buffer_sizes[index] as u32;
         }
         // WARNING: Importing DMA buffers with an offset is not officially supported by V4L2, but
         // several drivers (including MTK venc) will respect the data_offset field.
