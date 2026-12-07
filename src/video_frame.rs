@@ -110,7 +110,7 @@ pub trait VideoFrame: Send + Sync + Sized + Debug + 'static {
             return Err("Cannot convert compressed format into decoded format".to_string());
         }
 
-        Ok(DecodedFormat::from(self.fourcc()))
+        DecodedFormat::try_from(self.fourcc()).map_err(|e| e.to_string())
     }
 
     fn encoded_format(&self) -> Result<EncodedFormat, String> {

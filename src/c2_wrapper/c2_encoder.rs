@@ -131,11 +131,12 @@ where
         alloc_cb: Arc<Mutex<dyn FnMut() -> Option<V> + Send + 'static>>,
         options: Self::Options,
     ) -> Result<Self, String> {
+        let input_format = DecodedFormat::try_from(input_fourcc).map_err(|e| e.to_string())?;
         let mut backend = B::new(options)?;
-        let (encoder, visible_resolution, coded_resolution) = backend
-            .get_encoder(DecodedFormat::from(input_fourcc), EncodedFormat::from(output_fourcc))?;
+        let (encoder, visible_resolution, coded_resolution) =
+            backend.get_encoder(input_format, EncodedFormat::from(output_fourcc))?;
         (*framepool_hint_cb.lock().unwrap())(StreamInfo {
-            format: DecodedFormat::from(input_fourcc),
+            format: input_format,
             coded_resolution: coded_resolution.clone(),
             display_resolution: visible_resolution.clone(),
             // Needs to be equal to the pipeline depth, which is decided by the client. Ideally, we

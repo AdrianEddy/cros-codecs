@@ -20,7 +20,6 @@ use std::sync::atomic::{fence, Ordering};
 use std::sync::Arc;
 
 use crate::video_frame::{ReadMapping, VideoFrame, WriteMapping};
-#[cfg(feature = "vaapi")]
 use crate::DecodedFormat;
 use crate::{Fourcc, FrameLayout, Resolution};
 
@@ -358,6 +357,10 @@ pub enum GenericDmaVideoFrameError {
     /// pitch or size short of what its format needs at the frame's resolution.
     #[error("{0}")]
     Layout(String),
+    /// The layout's fourcc is no decoded format the frame's readers know (and no compressed
+    /// one): their plane math has nothing to read it by.
+    #[error("{0}")]
+    Format(crate::UnsupportedFourcc),
 }
 
 impl Clone for GenericDmaVideoFrame {
@@ -370,7 +373,8 @@ impl Clone for GenericDmaVideoFrame {
 impl GenericDmaVideoFrame {
     /// A frame over the DMA-BUF descriptors `dma_handles`, laid out as `layout`. Each
     /// descriptor's size is read once, here: a descriptor the kernel states no size for is
-    /// refused ([`GenericDmaVideoFrameError::Stat`]), as is a layout the buffers cannot hold
+    /// refused ([`GenericDmaVideoFrameError::Stat`]), as are a fourcc no decoded format stands
+    /// for ([`GenericDmaVideoFrameError::Format`]) and a layout the buffers cannot hold
     /// ([`GenericDmaVideoFrameError::Layout`]). A layout is one buffer holding every plane at
     /// offsets that do not go down, or one buffer a plane, plane `i` in buffer `i` from its
     /// offset to the buffer's end; each plane starts inside its buffer, with the pitch and size
@@ -398,6 +402,9 @@ impl GenericDmaVideoFrame {
             })
             .collect::<Result<_, _>>()?;
         let ret = GenericDmaVideoFrame { dma_handles, buffer_sizes, layout };
+        if !ret.is_compressed() {
+            DecodedFormat::try_from(ret.fourcc()).map_err(GenericDmaVideoFrameError::Format)?;
+        }
         ret.check_planes()
             .and_then(|()| ret.validate_frame())
             .map_err(GenericDmaVideoFrameError::Layout)?;

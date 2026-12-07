@@ -260,20 +260,37 @@ impl FromStr for DecodedFormat {
     }
 }
 
-impl From<Fourcc> for DecodedFormat {
-    fn from(fourcc: Fourcc) -> DecodedFormat {
+/// A fourcc no [`DecodedFormat`] stands for: the refusal of [`DecodedFormat`]'s
+/// `TryFrom<Fourcc>`. A frame of one is refused where it is made
+/// (`GenericDmaVideoFrame::new`, `GbmDevice::new_frame`), so no reader of the frame's
+/// planes meets it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnsupportedFourcc(pub Fourcc);
+
+impl std::fmt::Display for UnsupportedFourcc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fourcc {} is no decoded format (I420, NV12, NM12, MM21, P010, Y210)", self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedFourcc {}
+
+impl TryFrom<Fourcc> for DecodedFormat {
+    type Error = UnsupportedFourcc;
+
+    fn try_from(fourcc: Fourcc) -> Result<DecodedFormat, UnsupportedFourcc> {
         match fourcc.to_string().as_str() {
-            "I420" => DecodedFormat::I420,
-            "NV12" | "NM12" => DecodedFormat::NV12,
-            "MM21" => DecodedFormat::MM21,
+            "I420" => Ok(DecodedFormat::I420),
+            "NV12" | "NM12" => Ok(DecodedFormat::NV12),
+            "MM21" => Ok(DecodedFormat::MM21),
             // 10-bit decode-output surfaces. P010 (2-plane semi-planar
             // 4:2:0-10) and Y210 (single-plane packed 4:2:2-10) map to their own
             // variants — NOT to the planar, LSB-justified I010/I210 — so plane
             // count, packing and sample justification stay truthful for every
             // consumer (StreamInfo, VideoFrame layout math, CPU readback).
-            "P010" => DecodedFormat::P010,
-            "Y210" => DecodedFormat::Y210,
-            _ => todo!("Fourcc {} not yet supported", fourcc),
+            "P010" => Ok(DecodedFormat::P010),
+            "Y210" => Ok(DecodedFormat::Y210),
+            _ => Err(UnsupportedFourcc(fourcc)),
         }
     }
 }
@@ -456,6 +473,10 @@ pub enum BlockingMode {
 }
 
 #[cfg(test)]
+#[path = "decoded_format_tests.rs"]
+mod decoded_format_tests;
+
+#[cfg(test)]
 mod tests {
     use super::DecodedFormat;
     use super::Fourcc;
@@ -468,13 +489,13 @@ mod tests {
     #[test]
     fn decoded_format_10bit_fourcc_roundtrip() {
         // 10-bit 4:2:0 (P010) <-> P010
-        assert_eq!(DecodedFormat::from(Fourcc::from(b"P010")), DecodedFormat::P010);
+        assert_eq!(DecodedFormat::try_from(Fourcc::from(b"P010")), Ok(DecodedFormat::P010));
         assert_eq!(Fourcc::from(DecodedFormat::P010), Fourcc::from(b"P010"));
         // 10-bit 4:2:2 (Y210) <-> Y210
-        assert_eq!(DecodedFormat::from(Fourcc::from(b"Y210")), DecodedFormat::Y210);
+        assert_eq!(DecodedFormat::try_from(Fourcc::from(b"Y210")), Ok(DecodedFormat::Y210));
         assert_eq!(Fourcc::from(DecodedFormat::Y210), Fourcc::from(b"Y210"));
         // 8-bit 4:2:0 (NV12) still maps as before.
-        assert_eq!(DecodedFormat::from(Fourcc::from(b"NV12")), DecodedFormat::NV12);
+        assert_eq!(DecodedFormat::try_from(Fourcc::from(b"NV12")), Ok(DecodedFormat::NV12));
         assert_eq!(Fourcc::from(DecodedFormat::NV12), Fourcc::from(b"NV12"));
     }
 
@@ -483,8 +504,8 @@ mod tests {
     // carry different plane math.
     #[test]
     fn native_10bit_fourccs_are_not_planar_formats() {
-        assert_ne!(DecodedFormat::from(Fourcc::from(b"P010")), DecodedFormat::I010);
-        assert_ne!(DecodedFormat::from(Fourcc::from(b"Y210")), DecodedFormat::I210);
+        assert_ne!(DecodedFormat::try_from(Fourcc::from(b"P010")), Ok(DecodedFormat::I010));
+        assert_ne!(DecodedFormat::try_from(Fourcc::from(b"Y210")), Ok(DecodedFormat::I210));
     }
 
     #[test]

@@ -500,6 +500,10 @@ impl GbmDevice {
             #[cfg(feature = "v4l2")]
             export_handles: vec![],
         };
+        // A fourcc no decoded format stands for has no plane math to allocate by.
+        if !ret.is_compressed() {
+            ret.decoded_format()?;
+        }
 
         if ret.is_compressed() {
             let buffer_size = buffer_size_for_area(coded_resolution.width, coded_resolution.height);

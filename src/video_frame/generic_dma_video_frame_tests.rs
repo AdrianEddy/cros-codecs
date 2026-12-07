@@ -21,6 +21,7 @@ use crate::Fourcc;
 use crate::FrameLayout;
 use crate::PlaneLayout;
 use crate::Resolution;
+use crate::UnsupportedFourcc;
 
 /// A file of `len` bytes named after `name` in the temporary directory (unlinked once open).
 fn buffer(name: &str, len: u64) -> File {
@@ -213,5 +214,23 @@ fn a_copy_owns_close_on_exec_duplicates_of_the_frames_descriptors() {
     drop(frame);
     for (how, copy) in &copies {
         assert_eq!(copy.dma_handles[0].metadata().unwrap().len(), 64 * 64 * 3 / 2, "{how}");
+    }
+}
+
+/// A layout whose fourcc no decoded format stands for (packed 4:2:2, RGB) is refused, naming
+/// the fourcc, where the frame's plane math (its layout check) reached
+/// `DecodedFormat::from`'s `todo!()` and panicked.
+#[test]
+fn a_fourcc_no_decoded_format_stands_for_is_refused() {
+    for name in [b"YUYV", b"AR24"] {
+        let mut layout = nv12_layout(0, 0);
+        layout.format.0 = Fourcc::from(name);
+        let tag = format!("fourcc-{}", String::from_utf8_lossy(name));
+        match GenericDmaVideoFrame::new(vec![buffer(&tag, 64 * 64 * 3 / 2)], layout) {
+            Err(GenericDmaVideoFrameError::Format(UnsupportedFourcc(fourcc))) => {
+                assert_eq!(fourcc, Fourcc::from(name))
+            }
+            other => panic!("{tag}: {other:?}"),
+        }
     }
 }
