@@ -30,8 +30,12 @@ fn encode_errors_return_what_they_wrap_as_their_source() {
         last = Some(this);
         level = this.source();
     }
-    assert_eq!(levels, 5, "EncodeError, the synthesizer's, the NALU writer's, the bit writer's, the I/O error");
-    let io = last.and_then(|l| l.downcast_ref::<std::io::Error>()).expect("the I/O error at the root");
+    assert_eq!(
+        levels, 5,
+        "EncodeError, the synthesizer's, the NALU writer's, the bit writer's, the I/O error"
+    );
+    let io =
+        last.and_then(|l| l.downcast_ref::<std::io::Error>()).expect("the I/O error at the root");
     assert_eq!(io.kind(), std::io::ErrorKind::WriteZero);
 
     let tunings = EncodeError::InvalidTunings(InvalidRateControlError("zero average"));

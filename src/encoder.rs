@@ -230,7 +230,9 @@ impl fmt::Display for EncodeError {
 impl std::error::Error for EncodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            EncodeError::Unsupported | EncodeError::InvalidInternalState | EncodeError::Ended => None,
+            EncodeError::Unsupported | EncodeError::InvalidInternalState | EncodeError::Ended => {
+                None
+            }
             EncodeError::InvalidTunings(x) => Some(x),
             EncodeError::ImportFailed(x) | EncodeError::StatelessBackendError(x) => Some(x),
             EncodeError::StatefulBackendError(x) => Some(x),
