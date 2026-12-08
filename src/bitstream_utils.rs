@@ -457,6 +457,15 @@ impl fmt::Display for BitWriterError {
     }
 }
 
+impl std::error::Error for BitWriterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            BitWriterError::InvalidBitCount => None,
+            BitWriterError::Io(x) => Some(x),
+        }
+    }
+}
+
 impl From<std::io::Error> for BitWriterError {
     fn from(err: std::io::Error) -> Self {
         BitWriterError::Io(err)

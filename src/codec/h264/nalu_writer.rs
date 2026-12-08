@@ -128,6 +128,16 @@ impl fmt::Display for NaluWriterError {
     }
 }
 
+impl std::error::Error for NaluWriterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            NaluWriterError::Overflow => None,
+            NaluWriterError::Io(x) => Some(x),
+            NaluWriterError::BitWriterError(x) => Some(x),
+        }
+    }
+}
+
 impl From<std::io::Error> for NaluWriterError {
     fn from(err: std::io::Error) -> Self {
         NaluWriterError::Io(err)

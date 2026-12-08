@@ -52,6 +52,15 @@ impl fmt::Display for SynthesizerError {
     }
 }
 
+impl std::error::Error for SynthesizerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SynthesizerError::Unsupported | SynthesizerError::Invalid(_) => None,
+            SynthesizerError::NaluWriter(x) => Some(x),
+        }
+    }
+}
+
 impl From<NaluWriterError> for SynthesizerError {
     fn from(err: NaluWriterError) -> Self {
         SynthesizerError::NaluWriter(err)

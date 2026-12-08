@@ -25,6 +25,15 @@ impl fmt::Display for ObuWriterError {
     }
 }
 
+impl std::error::Error for ObuWriterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ObuWriterError::BitWriterError(x) => Some(x),
+            ObuWriterError::UnalignedLeb128 => None,
+        }
+    }
+}
+
 impl From<BitWriterError> for ObuWriterError {
     fn from(err: BitWriterError) -> Self {
         ObuWriterError::BitWriterError(err)

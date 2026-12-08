@@ -224,6 +224,23 @@ impl fmt::Display for EncodeError {
     }
 }
 
+/// Each variant that wraps another error returns it from `source()`, so a caller
+/// walking the chain reaches the backend's or the synthesizer's own error (a
+/// `VAStatus`, an I/O error) typed.
+impl std::error::Error for EncodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EncodeError::Unsupported | EncodeError::InvalidInternalState | EncodeError::Ended => None,
+            EncodeError::InvalidTunings(x) => Some(x),
+            EncodeError::ImportFailed(x) | EncodeError::StatelessBackendError(x) => Some(x),
+            EncodeError::StatefulBackendError(x) => Some(x),
+            EncodeError::H264SynthesizerError(x) => Some(x),
+            EncodeError::H265SynthesizerError(x) => Some(x),
+            EncodeError::AV1SynthesizerError(x) => Some(x),
+        }
+    }
+}
+
 impl From<InvalidRateControlError> for EncodeError {
     fn from(err: InvalidRateControlError) -> Self {
         EncodeError::InvalidTunings(err)
@@ -314,6 +331,9 @@ pub fn simple_encode_loop<H>(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod error_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

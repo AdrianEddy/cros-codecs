@@ -76,6 +76,17 @@ impl fmt::Display for SynthesizerError {
     }
 }
 
+impl std::error::Error for SynthesizerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SynthesizerError::Unsupported | SynthesizerError::InvalidSyntaxElementValue(_) => None,
+            SynthesizerError::ConversionError(x) => Some(x),
+            SynthesizerError::ObuWriter(x) => Some(x),
+            SynthesizerError::Io(x) => Some(x),
+        }
+    }
+}
+
 impl From<TryFromIntError> for SynthesizerError {
     fn from(err: TryFromIntError) -> Self {
         SynthesizerError::ConversionError(err)
