@@ -205,28 +205,33 @@ pub enum EncodeError {
     Ended,
 }
 
+/// A variant that wraps another error states its own step alone: the error it
+/// wraps is its `source()`, not its text too, so a walk down the chain (anyhow's
+/// `{:#}`, a log's list of causes) says each level once.
 impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            EncodeError::Unsupported => write!(f, "unsupported"),
-            EncodeError::InvalidInternalState => {
-                write!(f, "invalid internal state. This is likely a bug.")
+        f.write_str(match self {
+            EncodeError::Unsupported => "unsupported",
+            EncodeError::InvalidInternalState => "invalid internal state. This is likely a bug.",
+            EncodeError::InvalidTunings(_) => "invalid tunings",
+            EncodeError::ImportFailed(_) => "importing the input frame",
+            EncodeError::StatelessBackendError(_) | EncodeError::StatefulBackendError(_) => {
+                "backend"
             }
-            EncodeError::InvalidTunings(x) => write!(f, "invalid tunings: {}", x),
-            EncodeError::ImportFailed(x) => write!(f, "importing the input frame: {}", x),
-            EncodeError::StatelessBackendError(x) => write!(f, "{}", x.to_string()),
-            EncodeError::StatefulBackendError(x) => write!(f, "{}", x.to_string()),
-            EncodeError::H264SynthesizerError(x) => write!(f, "{}", x.to_string()),
-            EncodeError::H265SynthesizerError(x) => write!(f, "{}", x.to_string()),
-            EncodeError::AV1SynthesizerError(x) => write!(f, "{}", x.to_string()),
-            EncodeError::Ended => write!(f, "the encoder ended at an earlier fault"),
-        }
+            EncodeError::H264SynthesizerError(_) => "synthesizing an H.264 header",
+            EncodeError::H265SynthesizerError(_) => "synthesizing an H.265 header",
+            EncodeError::AV1SynthesizerError(_) => "synthesizing an AV1 OBU",
+            EncodeError::Ended => "the encoder ended at an earlier fault",
+        })
     }
 }
 
 /// Each variant that wraps another error returns it from `source()`, so a caller
 /// walking the chain reaches the backend's or the synthesizer's own error (a
-/// `VAStatus`, an I/O error) typed.
+/// `VAStatus`, an I/O error) typed. A backend's error held in `anyhow` (the
+/// backend errors' `Other`, which is `#[error(transparent)]`: no words of its
+/// own, and a `source()` that skips the error it holds) is returned as the error
+/// `anyhow` holds, so the next level is that error itself.
 impl std::error::Error for EncodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -234,6 +239,9 @@ impl std::error::Error for EncodeError {
                 None
             }
             EncodeError::InvalidTunings(x) => Some(x),
+            EncodeError::ImportFailed(StatelessBackendError::Other(x))
+            | EncodeError::StatelessBackendError(StatelessBackendError::Other(x))
+            | EncodeError::StatefulBackendError(StatefulBackendError::Other(x)) => Some(&**x),
             EncodeError::ImportFailed(x) | EncodeError::StatelessBackendError(x) => Some(x),
             EncodeError::StatefulBackendError(x) => Some(x),
             EncodeError::H264SynthesizerError(x) => Some(x),

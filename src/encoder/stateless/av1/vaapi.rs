@@ -758,8 +758,10 @@ where
     }
 }
 
+/// A packed AV1 header the synthesizer could not write: a `packed AV1 header`
+/// context over the synthesizer's error, kept typed as its source.
 fn synthesis_error(e: SynthesizerError) -> StatelessBackendError {
-    StatelessBackendError::Other(anyhow::anyhow!("packed AV1 header: {e}"))
+    StatelessBackendError::Other(anyhow::Error::new(e).context("packed AV1 header"))
 }
 
 /// The OBU header of a temporal delimiter, as the predictor writes it.

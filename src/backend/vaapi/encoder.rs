@@ -426,8 +426,9 @@ where
     /// unit or OBU that ends byte-aligned, some for one that ends mid-byte (an H.264
     /// slice header, which the driver continues with the slice data from the last
     /// bit stated). It writes into the backend's [`Self::packed_header`] buffer,
-    /// which `vaCreateBuffer` copies.
-    pub(crate) fn add_packed_header<P, E: std::fmt::Display>(
+    /// which `vaCreateBuffer` copies. A synthesis that fails is a `packed header`
+    /// context over the synthesizer's error, kept typed as its source.
+    pub(crate) fn add_packed_header<P, E: std::error::Error + Send + Sync + 'static>(
         &mut self,
         picture: &mut Picture<PictureNew, P>,
         header_type: EncPackedHeaderType,
@@ -435,8 +436,9 @@ where
     ) -> StatelessBackendResult<()> {
         let data = &mut self.packed_header;
         data.clear();
-        let padding = synthesize(data)
-            .map_err(|e| StatelessBackendError::Other(anyhow!("packed header: {e}")))?;
+        let padding = synthesize(data).map_err(|e| {
+            StatelessBackendError::Other(anyhow::Error::new(e).context("packed header"))
+        })?;
         let bit_length = (data.len() * 8) as u32 - u32::from(padding);
         let param = BufferType::EncPackedHeaderParameter(EncPackedHeaderParameter::new(
             header_type,

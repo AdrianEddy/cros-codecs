@@ -47,7 +47,7 @@ impl fmt::Display for SynthesizerError {
             SynthesizerError::Invalid(what) => {
                 write!(f, "tried to synthesize an invalid header: {what}")
             }
-            SynthesizerError::NaluWriter(x) => write!(f, "{}", x.to_string()),
+            SynthesizerError::NaluWriter(_) => write!(f, "NAL unit writer"),
         }
     }
 }

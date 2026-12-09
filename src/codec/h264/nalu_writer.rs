@@ -122,8 +122,8 @@ impl fmt::Display for NaluWriterError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             NaluWriterError::Overflow => write!(f, "value increment caused value overflow"),
-            NaluWriterError::Io(x) => write!(f, "{}", x.to_string()),
-            NaluWriterError::BitWriterError(x) => write!(f, "{}", x.to_string()),
+            NaluWriterError::Io(_) => write!(f, "io"),
+            NaluWriterError::BitWriterError(_) => write!(f, "bit writer"),
         }
     }
 }
