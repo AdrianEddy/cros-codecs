@@ -37,6 +37,8 @@ use nix::sys::epoll::EpollEvent;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use nix::sys::epoll::EpollFlags;
 #[cfg(any(target_os = "linux", target_os = "android"))]
+use nix::sys::eventfd::EfdFlags;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use nix::sys::eventfd::EventFd;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use crate::decoder::event_signal_stub::{Errno, EventFd};
@@ -402,8 +404,14 @@ where
     pub fn new(backend: B, blocking_mode: BlockingMode) -> Result<Self, NewStatelessDecoderError> {
         let ready_queue =
             ReadyFramesQueue::new().map_err(NewStatelessDecoderError::ReadyFramesQueue)?;
+        // Non-blocking: each `decode` that answers `CheckEvents` while a format change waits
+        // clears it, and from the second such `decode` on it is already clear.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let awaiting_format_event = EventFd::from_flags(EfdFlags::EFD_NONBLOCK);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let awaiting_format_event = EventFd::new();
         let awaiting_format_event =
-            EventFd::new().map_err(NewStatelessDecoderError::AwaitingFormatEventFd)?;
+            awaiting_format_event.map_err(NewStatelessDecoderError::AwaitingFormatEventFd)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let epoll_fd = {
             let epoll_fd =
@@ -471,7 +479,7 @@ where
             } else {
                 // Since the ready queue is not empty yet, we can't start the DRC.
                 // Clear the awaiting format event as we cannot process this yet.
-                self.awaiting_format_event.read().unwrap();
+                clear_awaiting_format_event(&self.awaiting_format_event);
                 return Err(DecodeError::CheckEvents);
             }
         }
@@ -493,13 +501,29 @@ where
             if let DecodingState::AwaitingFormat(format_info) = self.decoding_state.clone() {
                 on_format_changed(self, &format_info);
                 self.decoding_state = DecodingState::Reset;
-                self.awaiting_format_event.read().unwrap();
+                clear_awaiting_format_event(&self.awaiting_format_event);
                 Some(DecoderEvent::FormatChanged)
             } else {
                 None
             }
         })
     }
+}
+
+/// Clear the awaiting format event, which an earlier clear may have cleared already: its read then
+/// finds the counter at zero (`EAGAIN`) instead of blocking until the next format change.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn clear_awaiting_format_event(event: &EventFd) {
+    match event.read() {
+        Ok(_) | Err(Errno::EAGAIN) => (),
+        Err(e) => panic!("failed to clear the awaiting format event: {e}"),
+    }
+}
+
+/// Clear the awaiting format event: the stub's holds nothing to clear.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn clear_awaiting_format_event(event: &EventFd) {
+    event.read().unwrap();
 }
 
 #[cfg(test)]

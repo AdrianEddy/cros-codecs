@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #[cfg(test)]
+mod drc_flush_tests;
+#[cfg(test)]
 mod mvc_tests;
 #[cfg(test)]
 mod negotiation_tests;
