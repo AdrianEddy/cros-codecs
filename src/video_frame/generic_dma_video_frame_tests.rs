@@ -9,6 +9,7 @@
 //! sizes. Host tests: a plain file stands in for the DMA-BUF.
 
 use std::fs::File;
+use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 
@@ -16,6 +17,7 @@ use nix::libc;
 
 use super::GenericDmaVideoFrame;
 use super::GenericDmaVideoFrameError;
+use super::MappedBuffer;
 use crate::video_frame::VideoFrame;
 use crate::Fourcc;
 use crate::FrameLayout;
@@ -233,4 +235,20 @@ fn a_fourcc_no_decoded_format_stands_for_is_refused() {
             other => panic!("{tag}: {other:?}"),
         }
     }
+}
+
+/// A mapping ends with the object that holds it: nothing unmapped a frame's, so each frame read
+/// kept its pages mapped, and its buffer alive, for the life of the process.
+#[test]
+fn a_dropped_mapping_is_unmapped() {
+    let file = buffer("mapped", 64 * 64);
+    let inode = file.metadata().unwrap().ino().to_string();
+    let mapped = || {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        maps.lines().filter(|line| line.split_whitespace().nth(4) == Some(&inode)).count()
+    };
+    let mapping = MappedBuffer::new(file.as_fd(), 64 * 64, false).unwrap();
+    assert_eq!(mapped(), 1, "the buffer is mapped");
+    drop(mapping);
+    assert_eq!(mapped(), 0, "the buffer is mapped no longer");
 }

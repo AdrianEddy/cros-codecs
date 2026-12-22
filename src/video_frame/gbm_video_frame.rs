@@ -30,6 +30,7 @@ use crate::PlaneLayout;
 use crate::Resolution;
 
 use drm_fourcc::DrmFourcc;
+use drm_fourcc::DrmModifier;
 #[cfg(feature = "v4l2")]
 use gbm_sys::gbm_import_fd_data;
 #[cfg(feature = "vaapi")]
@@ -187,6 +188,9 @@ pub struct GbmVideoFrame {
     fourcc: Fourcc,
     resolution: Resolution,
     bo: Vec<*mut gbm_bo>,
+    // Where the planes lie in `bo[0]` when GBM can't say: the buffer is one linear R8 plane to it
+    // (see `GbmDevice::new_packed_bo`).
+    packed_planes: Option<Vec<PlaneLayout>>,
     // This reference is just to create a lifetime constraint. We don't want someone to close the
     // device before free'ing up all allocated VideoFrames. We keep it optional just so that we can
     // create default video frames for the purpose of signaling a drain event.
@@ -199,6 +203,9 @@ pub struct GbmVideoFrame {
 
 impl GbmVideoFrame {
     fn get_plane_offset(&self) -> Vec<usize> {
+        if let Some(planes) = &self.packed_planes {
+            return planes.iter().map(|plane| plane.offset).collect();
+        }
         let mut ret: Vec<usize> = vec![];
         for plane_idx in 0..self.num_planes() {
             // SAFETY: This assumes self.bo contains valid GBM buffer objects.
@@ -215,6 +222,9 @@ impl GbmVideoFrame {
 
     #[allow(dead_code)]
     fn get_modifier(&self) -> u64 {
+        if self.packed_planes.is_some() {
+            return DrmModifier::Linear.into();
+        }
         // SAFETY: This assumes self.bo[0] contains a valid GBM buffer object.
         unsafe { gbm_bo_get_modifier(self.bo[0]) }
     }
@@ -239,9 +249,14 @@ impl GbmVideoFrame {
     }
 
     pub fn to_generic_dma_video_frame(self) -> Result<GenericDmaVideoFrame, String> {
+        // One buffer holds every plane, or each plane has its own.
         let planes: Vec<PlaneLayout> = zip(self.get_plane_offset(), self.get_plane_pitch())
             .enumerate()
-            .map(|x| PlaneLayout { buffer_index: x.0, offset: x.1 .0, stride: x.1 .1 })
+            .map(|(plane, (offset, stride))| PlaneLayout {
+                buffer_index: if self.bo.len() == 1 { 0 } else { plane },
+                offset,
+                stride,
+            })
             .collect();
         // SAFETY: gbm_bo_get_fd returns a new, owned FD every time it is called, so this should be
         // safe as long as self.bo contains valid buffer objects.
@@ -364,6 +379,9 @@ impl VideoFrame for GbmVideoFrame {
     }
 
     fn get_plane_pitch(&self) -> Vec<usize> {
+        if let Some(planes) = &self.packed_planes {
+            return planes.iter().map(|plane| plane.stride).collect();
+        }
         let mut ret: Vec<usize> = vec![];
         for plane_idx in 0..self.num_planes() {
             // SAFETY: This assumes self.bo contains valid GBM buffer objects.
@@ -485,6 +503,58 @@ impl GbmDevice {
         }
     }
 
+    /// One linear R8 buffer holding every plane of `frame` at `coded_resolution`, and where each
+    /// plane lies in it: the planes share the buffer's pitch, each starting on the row after the
+    /// last of the one before.
+    ///
+    /// No row may be left between two planes. Mesa's radeonsi bounds the VA-API decode target by
+    /// the sum of the imported planes' sizes, counted from the first plane, so a gap takes as many
+    /// bytes off the end of the last plane: the decoder's writes past the bound are lost.
+    fn new_packed_bo(
+        &self,
+        frame: &GbmVideoFrame,
+        coded_resolution: Resolution,
+    ) -> Option<(*mut gbm_bo, Vec<PlaneLayout>)> {
+        let Resolution { width, height } = coded_resolution;
+        let width = zip(frame.get_horizontal_subsampling(), frame.get_bytes_per_element())
+            .map(|(subsampling, bytes)| (width as usize).div_ceil(subsampling) * bytes)
+            .max()?;
+        let rows: Vec<usize> = frame
+            .get_vertical_subsampling()
+            .into_iter()
+            .map(|subsampling| (height as usize).div_ceil(subsampling))
+            .collect();
+        // SAFETY: This should be safe because we would not instantiate a GbmDevice unless the call
+        // to gbm_create_device was successful.
+        let bo = unsafe {
+            gbm_bo_create(
+                self.device,
+                width as u32,
+                rows.iter().sum::<usize>() as u32,
+                DrmFourcc::R8 as u32,
+                gbm_bo_flags::GBM_BO_USE_LINEAR as u32,
+            )
+        };
+        if bo.is_null() {
+            return None;
+        }
+        // SAFETY: bo is the valid buffer object created above.
+        let stride = unsafe { gbm_bo_get_stride_for_plane(bo, 0) as usize };
+        let planes = rows
+            .iter()
+            .scan(0, |offset, rows| {
+                let plane = PlaneLayout { buffer_index: 0, offset: *offset, stride };
+                *offset += rows * stride;
+                Some(plane)
+            })
+            .collect();
+        Some((bo, planes))
+    }
+
+    /// A frame of `coded_resolution`, whose [`VideoFrame::resolution`] is `visible_resolution`.
+    /// That is also the size a VA-API import of the frame states, and radeonsi derives the decode
+    /// target's bounds from it: a frame to decode into there needs both to be the stream's coded
+    /// size, in whole 16x16 blocks.
     pub fn new_frame(
         self: Arc<Self>,
         fourcc: Fourcc,
@@ -496,6 +566,7 @@ impl GbmDevice {
             fourcc: fourcc,
             resolution: visible_resolution,
             bo: vec![],
+            packed_planes: None,
             _device: Some(Arc::clone(&self)),
             #[cfg(feature = "v4l2")]
             export_handles: vec![],
@@ -552,7 +623,13 @@ impl GbmDevice {
                     },
                 )
             };
-            if bo.is_null() {
+            if !bo.is_null() {
+                ret.bo.push(bo);
+            } else if let Some((bo, planes)) = self.new_packed_bo(&ret, coded_resolution) {
+                // Mesa's GBM allocates no YUV format, whatever the usage.
+                ret.bo.push(bo);
+                ret.packed_planes = Some(planes);
+            } else {
                 return Err(format!(
                     "Error allocating contiguous buffer! Fourcc: {} width: {} height: {}",
                     fourcc.to_string(),
@@ -560,8 +637,6 @@ impl GbmDevice {
                     coded_resolution.height
                 ));
             }
-
-            ret.bo.push(bo);
         } else {
             // We hack multiplanar formats into GBM by making a bunch of separate BO's.
             // The usage flag is ignored here because R8 are generally not supported
@@ -629,6 +704,7 @@ impl GbmDevice {
             fourcc: fourcc,
             resolution: resolution,
             bo: vec![],
+            packed_planes: None,
             export_handles: vec![],
             _device: Some(Arc::clone(&self)),
         };
@@ -719,6 +795,7 @@ impl GbmDevice {
             fourcc: Fourcc::from(descriptor.fourcc),
             resolution: Resolution { width: descriptor.width, height: descriptor.height },
             bo: vec![],
+            packed_planes: None,
         };
 
         let buffers = [

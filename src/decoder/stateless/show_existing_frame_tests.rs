@@ -33,6 +33,7 @@ use crate::codec::av1::parser::FrameHeaderObu;
 use crate::codec::av1::parser::StreamInfo as Av1StreamInfo;
 use crate::codec::av1::parser::TileGroupObu;
 use crate::codec::av1::parser::NUM_REF_FRAMES as AV1_NUM_REF_FRAMES;
+use crate::codec::vp9::parser::FrameType as Vp9FrameType;
 use crate::codec::vp9::parser::Header as Vp9Header;
 use crate::codec::vp9::parser::Segmentation;
 use crate::codec::vp9::parser::MAX_SEGMENTS;
@@ -78,12 +79,17 @@ impl StatelessVp9DecoderBackend for HostBackend {
 
     fn submit_picture(
         &mut self,
-        picture: PendingPicture,
-        _hdr: &Vp9Header,
-        _reference_frames: &[Option<HostHandle>; VP9_NUM_REF_FRAMES],
+        mut picture: PendingPicture,
+        hdr: &Vp9Header,
+        reference_frames: &[Option<HostHandle>; VP9_NUM_REF_FRAMES],
         _bitstream: &[u8],
         _segmentation: &[Segmentation; MAX_SEGMENTS],
     ) -> StatelessBackendResult<HostHandle> {
+        if hdr.frame_type == Vp9FrameType::InterFrame && !hdr.intra_only {
+            picture.name_references(
+                hdr.ref_frame_idx.iter().map(|&slot| reference_frames[usize::from(slot)].as_ref()),
+            );
+        }
         self.submit(picture)
     }
 }
@@ -94,7 +100,10 @@ impl StatelessDecoderBackendPicture<Av1> for HostBackend {
 
 impl StatelessAV1DecoderBackend for HostBackend {
     fn change_stream_info(&mut self, stream_info: &Av1StreamInfo) -> StatelessBackendResult<()> {
-        self.negotiate(stream_info.render_width, stream_info.render_height, MIN_NUM_FRAMES);
+        let sequence = &stream_info.seq_header;
+        let width = u32::from(sequence.max_frame_width_minus_1) + 1;
+        let height = u32::from(sequence.max_frame_height_minus_1) + 1;
+        self.negotiate(width, height, MIN_NUM_FRAMES);
         Ok(())
     }
 
@@ -109,11 +118,16 @@ impl StatelessAV1DecoderBackend for HostBackend {
 
     fn begin_picture(
         &mut self,
-        _picture: &mut PendingPicture,
+        picture: &mut PendingPicture,
         _stream_info: &Av1StreamInfo,
-        _hdr: &FrameHeaderObu,
-        _reference_frames: &[Option<HostHandle>; AV1_NUM_REF_FRAMES],
+        hdr: &FrameHeaderObu,
+        reference_frames: &[Option<HostHandle>; AV1_NUM_REF_FRAMES],
     ) -> StatelessBackendResult<()> {
+        if !hdr.frame_is_intra {
+            picture.name_references(
+                hdr.ref_frame_idx.iter().map(|&slot| reference_frames[usize::from(slot)].as_ref()),
+            );
+        }
         Ok(())
     }
 

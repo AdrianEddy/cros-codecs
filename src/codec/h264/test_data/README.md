@@ -68,3 +68,16 @@ src/third_party/blink/web_tests/media/content/test-25fps.mp4 \
 
 This test makes sure that the interlaced logic in the decoder actually works, specially that "frame
 splitting" works, as the fields here were encoded as frames.
+
+## 64x64-open-gop.h264
+
+50 pictures, 64x64, whose key frames after the first (every 12th in output order) are recovery
+points, not IDR pictures: the B pictures output before such a key frame and decoded after it refer
+to pictures before it, and the middle one of each three B pictures is a reference. Encoded with
+x264 through the ffmpeg command line:
+
+```
+ffmpeg -f lavfi -i "testsrc2=size=64x64:rate=25:duration=2" -pix_fmt yuv420p -c:v libx264 \
+-profile:v main -x264-params "keyint=12:min-keyint=12:scenecut=0:open-gop=1:bframes=3:b-adapt=0:\
+b-pyramid=normal:ref=3:threads=1" -bsf:v "filter_units=remove_types=9" 64x64-open-gop.h264
+```

@@ -55,6 +55,7 @@ pub use crate::BlockingMode;
 
 use crate::video_frame::VideoFrame;
 use crate::DecodedFormat;
+use crate::Rect;
 use crate::Resolution;
 
 /// Trait for a pool of frames in a particular format.
@@ -154,6 +155,13 @@ pub trait DecodedHandle {
     /// Returns the display resolution at the time this handle was decoded.
     fn display_resolution(&self) -> Resolution;
 
+    /// Returns the rectangle of the decoded frame to show: [`Self::display_resolution`], from
+    /// where the stream's cropping places it. By default from the frame's corner; a backend that
+    /// knows the cropping's offset overrides this.
+    fn visible_rect(&self) -> Rect {
+        self.display_resolution().into()
+    }
+
     /// Returns `true` if this handle has been completely decoded.
     fn is_ready(&self) -> bool;
 
@@ -190,6 +198,10 @@ where
 
     fn display_resolution(&self) -> Resolution {
         self.as_ref().display_resolution()
+    }
+
+    fn visible_rect(&self) -> Rect {
+        self.as_ref().visible_rect()
     }
 
     fn is_ready(&self) -> bool {

@@ -113,6 +113,7 @@ pub enum MmcoError {
     NoLongTermPic,
     ExpectedMarked,
     ExpectedExisting,
+    FieldOrderCntOutOfRange,
     UnknownMmco(u8),
 }
 
@@ -130,6 +131,9 @@ impl fmt::Display for MmcoError {
             }
             MmcoError::ExpectedExisting => {
                 write!(f, "picture cannot be marked as nonexisting for MMCO=3")
+            }
+            MmcoError::FieldOrderCntOutOfRange => {
+                write!(f, "a field order count is out of range after MMCO=5")
             }
             MmcoError::UnknownMmco(x) => write!(f, "unknown MMCO: {}", x),
         }
@@ -689,12 +693,11 @@ impl<T: Clone> Dpb<T> {
         marking.max_long_term_frame_idx
     }
 
-    /// Returns the new `max_long_term_frame_idx`.
-    pub fn mmco_op_5(&mut self, pic: &mut PictureData) -> MaxLongTermFrameIdx {
+    /// Returns the new `max_long_term_frame_idx`, or an error, with the DPB as it was, if a field
+    /// order count of `pic` leaves 32 bits.
+    pub fn mmco_op_5(&mut self, pic: &mut PictureData) -> Result<MaxLongTermFrameIdx, MmcoError> {
         log::debug!("MMCO op 5, marking all pictures in the DPB as unused for reference");
         log::trace!("Dpb state before MMCO=5: {:#?}", self);
-
-        self.mark_all_as_unused_for_ref();
 
         pic.has_mmco_5 = true;
 
@@ -723,14 +726,23 @@ impl<T: Clone> Dpb<T> {
                 pic.pic_order_cnt = 0;
             }
             Field::Frame => {
-                pic.top_field_order_cnt -= pic.pic_order_cnt;
-                pic.bottom_field_order_cnt -= pic.pic_order_cnt;
+                let temp_pic_order_cnt = pic.pic_order_cnt;
+                let less_temp = |order_cnt: i32| {
+                    order_cnt
+                        .checked_sub(temp_pic_order_cnt)
+                        .ok_or(MmcoError::FieldOrderCntOutOfRange)
+                };
+
+                pic.top_field_order_cnt = less_temp(pic.top_field_order_cnt)?;
+                pic.bottom_field_order_cnt = less_temp(pic.bottom_field_order_cnt)?;
                 pic.pic_order_cnt =
                     std::cmp::min(pic.top_field_order_cnt, pic.bottom_field_order_cnt);
             }
         }
 
-        MaxLongTermFrameIdx::NoLongTermFrameIndices
+        self.mark_all_as_unused_for_ref();
+
+        Ok(MaxLongTermFrameIdx::NoLongTermFrameIndices)
     }
 
     pub fn mmco_op_6(&mut self, pic: &mut PictureData, marking: &RefPicMarkingInner) {
@@ -1245,6 +1257,10 @@ impl<T> std::fmt::Debug for Dpb<T> {
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "mmco_5_tests.rs"]
+mod mmco_5_tests;
 
 #[cfg(test)]
 #[path = "dpb_tests.rs"]

@@ -112,7 +112,8 @@ where
                     Some(DecoderEvent::FrameReady(frame)) => {
                         frame.sync().unwrap();
                         let mut job: C2DecodeJob<V> = Default::default();
-                        job.output = Some(frame.video_frame());
+                        job.output = Some(frame.display_frame());
+                        job.visible_rect = frame.visible_rect();
                         (*self.work_done_cb.lock().unwrap())(job);
                     }
                     Some(DecoderEvent::FormatChanged) => match stream_info {
@@ -133,13 +134,14 @@ where
                         let mut job: C2DecodeJob<V> = Default::default();
                         let mut dst_frame =
                             (*self.alloc_cb.lock().unwrap())().expect("Allocation failed!");
-                        let src_frame = &*frame.video_frame();
+                        let src_frame = &*frame.display_frame();
                         if let Err(err) = convert_video_frame(src_frame, &mut dst_frame) {
                             log::debug!("Error converting VideoFrame! {err}");
                             *self.state.lock().unwrap() = C2State::C2Error;
                             (*self.error_cb.lock().unwrap())(C2Status::C2BadValue);
                         }
                         job.output = Some(Arc::new(dst_frame));
+                        job.visible_rect = frame.visible_rect();
                         (*self.work_done_cb.lock().unwrap())(job);
                     }
                     Some(DecoderEvent::FormatChanged) => match stream_info {

@@ -166,15 +166,16 @@ fn build_pic_param(
     let seg_pred_prob = if seg.temporal_update { seg.pred_probs } else { [0xff, 0xff, 0xff] };
 
     let pic_param = libva::PictureParameterBufferVP9::new(
-        hdr.width.try_into().unwrap(),
-        hdr.height.try_into().unwrap(),
+        u16::try_from(hdr.width).context("Invalid frame width")?,
+        u16::try_from(hdr.height).context("Invalid frame height")?,
         reference_frames,
         &pic_fields,
         lf.level,
         lf.sharpness,
         hdr.tile_rows_log2,
         hdr.tile_cols_log2,
-        hdr.uncompressed_header_size_in_bytes.try_into().unwrap(),
+        u8::try_from(hdr.uncompressed_header_size_in_bytes)
+            .context("Invalid uncompressed header size")?,
         hdr.header_size_in_bytes,
         seg.tree_probs,
         seg_pred_prob,
@@ -296,6 +297,9 @@ impl<V: VideoFrame> StatelessDecoder<Vp9, VaapiBackend<V>> {
         Self::new(VaapiBackend::new(display, true), blocking_mode)
     }
 }
+
+#[cfg(test)]
+mod frame_size_tests;
 
 #[cfg(test)]
 mod tests {

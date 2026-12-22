@@ -1832,7 +1832,8 @@ impl Parser {
         for j in 0..scaling_list.as_mut().len() {
             if next_scale != 0 {
                 let delta_scale = r.read_se::<i32>()?;
-                next_scale = ((last_scale as i32 + delta_scale + 256) % 256) as u8;
+                // Modulo 256: `delta_scale` may be any 32-bit value in a malformed stream.
+                next_scale = last_scale.wrapping_add(delta_scale as u8);
                 *use_default = j == 0 && next_scale == 0;
                 if *use_default {
                     return Ok(());
@@ -2147,12 +2148,14 @@ impl Parser {
             sps.offset_for_top_to_bottom_field = r.read_se()?;
             sps.num_ref_frames_in_pic_order_cnt_cycle = r.read_ue_max(254)?;
 
-            let mut offset_acc = 0;
+            let mut offset_acc = 0i32;
             for i in 0..usize::from(sps.num_ref_frames_in_pic_order_cnt_cycle) {
                 sps.offset_for_ref_frame[i] = r.read_se()?;
 
                 // (7-12) in the spec.
-                offset_acc += sps.offset_for_ref_frame[i];
+                offset_acc = offset_acc
+                    .checked_add(sps.offset_for_ref_frame[i])
+                    .ok_or("ExpectedDeltaPerPicOrderCntCycle is out of range")?;
             }
 
             sps.expected_delta_per_pic_order_cnt_cycle = offset_acc;
@@ -2751,6 +2754,14 @@ impl Header for NaluHeader {
 #[cfg(test)]
 #[path = "nalu_type_tests.rs"]
 mod nalu_type_tests;
+
+#[cfg(test)]
+#[path = "pic_order_cnt_cycle_tests.rs"]
+mod pic_order_cnt_cycle_tests;
+
+#[cfg(test)]
+#[path = "scaling_list_tests.rs"]
+mod scaling_list_tests;
 
 #[cfg(test)]
 #[path = "visible_rectangle_tests.rs"]

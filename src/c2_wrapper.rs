@@ -20,6 +20,7 @@ use std::vec::Vec;
 use crate::decoder::StreamInfo;
 use crate::video_frame::VideoFrame;
 use crate::Fourcc;
+use crate::Rect;
 
 pub mod c2_decoder;
 pub mod c2_encoder;
@@ -51,6 +52,8 @@ pub struct C2DecodeJob<V: VideoFrame> {
     // Decompressed output frame. Note that this needs to be reference counted because we may still
     // use this frame as a reference frame even while we're displaying it.
     pub output: Option<Arc<V>>,
+    // The part of `output` to show.
+    pub visible_rect: Rect,
     pub drain: DrainMode,
     // TODO: Add output delay and color aspect support as needed.
 }
@@ -72,7 +75,12 @@ where
 
 impl<V: VideoFrame> Default for C2DecodeJob<V> {
     fn default() -> Self {
-        Self { input: vec![], output: None, drain: DrainMode::NoDrain }
+        Self {
+            input: vec![],
+            output: None,
+            visible_rect: Rect::default(),
+            drain: DrainMode::NoDrain,
+        }
     }
 }
 
@@ -295,13 +303,18 @@ where
     // Note that in event of error, stop() must be called before we can start()
     // again. This is to ensure we clear out the work queue.
     // State will be C2Stopped after this call.
+    // Returns C2BadState if the worker thread panicked, in itself or in a callback: the work it had
+    // left is lost.
     pub fn stop(&mut self) -> C2Status {
+        let mut status = C2Status::C2Ok;
         *self.state.lock().unwrap() = C2State::C2Stopped;
         let mut worker_thread: Option<JoinHandle<()>> = None;
         std::mem::swap(&mut worker_thread, &mut self.worker_thread);
         self.worker_thread = match worker_thread {
             Some(worker_thread) => {
-                let _ = worker_thread.join();
+                if worker_thread.join().is_err() {
+                    status = C2Status::C2BadState;
+                }
                 None
             }
             None => None,
@@ -311,7 +324,7 @@ where
 
         self.awaiting_job_event.write(1).unwrap();
 
-        C2Status::C2Ok
+        status
     }
 
     // Add work to the work queue.
@@ -379,3 +392,7 @@ where
         self.stop();
     }
 }
+
+#[cfg(test)]
+#[path = "c2_wrapper_tests.rs"]
+mod tests;

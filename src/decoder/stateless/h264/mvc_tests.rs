@@ -79,13 +79,16 @@ impl StatelessH264DecoderBackend for HostBackend {
 
     fn decode_slice(
         &mut self,
-        _picture: &mut PendingPicture,
+        picture: &mut PendingPicture,
         _slice: &Slice,
         _sps: &Sps,
         _pps: &Pps,
-        _ref_pic_list0: &[&DpbEntry<HostHandle>],
-        _ref_pic_list1: &[&DpbEntry<HostHandle>],
+        ref_pic_list0: &[&DpbEntry<HostHandle>],
+        ref_pic_list1: &[&DpbEntry<HostHandle>],
     ) -> StatelessBackendResult<()> {
+        picture.name_references(
+            ref_pic_list0.iter().chain(ref_pic_list1).map(|entry| entry.reference.as_ref()),
+        );
         Ok(())
     }
 

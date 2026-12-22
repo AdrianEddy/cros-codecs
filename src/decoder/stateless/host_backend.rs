@@ -96,12 +96,14 @@ impl VideoFrame for HostFrame {
     }
 }
 
-/// A picture the host backend was asked to decode: its decode order and the
-/// timestamp it was decoded under.
+/// A picture the host backend was asked to decode: its decode order, the
+/// timestamp it was decoded under, and the pictures it names as references
+/// (`None` where the decoder holds no picture).
 #[derive(Debug)]
 pub(super) struct HostPicture {
     pub(super) index: usize,
     pub(super) decoded_at: u64,
+    pub(super) references: Vec<Option<Rc<HostPicture>>>,
     frame: Arc<HostFrame>,
 }
 
@@ -139,10 +141,23 @@ impl DecodedHandle for HostHandle {
     }
 }
 
-/// The picture being decoded: its timestamp and the frame `alloc_cb` gave it.
+/// The picture being decoded: its timestamp, the frame `alloc_cb` gave it, and the references
+/// named for it so far ([`Self::name_references`]).
 pub(super) struct PendingPicture {
     timestamp: u64,
     frame: HostFrame,
+    references: Vec<Option<Rc<HostPicture>>>,
+}
+
+impl PendingPicture {
+    /// Record the pictures the picture being decoded names as references.
+    pub(super) fn name_references<'a>(
+        &mut self,
+        references: impl IntoIterator<Item = Option<&'a HostHandle>>,
+    ) {
+        self.references
+            .extend(references.into_iter().map(|r| r.map(|handle| Rc::clone(&handle.picture))));
+    }
 }
 
 #[derive(Default)]
@@ -171,7 +186,7 @@ impl HostBackend {
         alloc_cb: &mut dyn FnMut() -> Option<HostFrame>,
     ) -> NewPictureResult<PendingPicture> {
         let frame = alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?;
-        Ok(PendingPicture { timestamp, frame })
+        Ok(PendingPicture { timestamp, frame, references: Vec::new() })
     }
 
     /// Number the picture and hand out its handle, unless this submit was asked
@@ -190,6 +205,7 @@ impl HostBackend {
             picture: Rc::new(HostPicture {
                 index,
                 decoded_at: picture.timestamp,
+                references: picture.references,
                 frame: Arc::new(picture.frame),
             }),
             timestamp: picture.timestamp,

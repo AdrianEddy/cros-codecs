@@ -118,8 +118,38 @@ fn detile_y_tile(dst: &mut [u8], src: &[u8], width: usize, height: usize) {
     }
 }
 
+/// A mapping of the first `len` bytes of a buffer, unmapped when dropped.
+struct MappedBuffer {
+    base: NonNull<libc::c_void>,
+    len: NonZeroUsize,
+}
+
+impl MappedBuffer {
+    fn new(fd: BorrowedFd, len: usize, is_writable: bool) -> Result<Self, String> {
+        let len = NonZeroUsize::new(len).ok_or("Attempted to map a buffer of length 0!")?;
+        let prot = if is_writable {
+            ProtFlags::PROT_READ | ProtFlags::PROT_WRITE
+        } else {
+            ProtFlags::PROT_READ
+        };
+        // SAFETY: a new mapping at an address the kernel picks aliases no Rust object.
+        let base = unsafe { mmap(None, len, prot, MapFlags::MAP_SHARED, fd, 0) }
+            .map_err(|err| format!("Error mapping plane {err}"))?;
+        Ok(Self { base, len })
+    }
+}
+
+impl Drop for MappedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `base` and `len` are those of a mapping this object alone owns.
+        let _ = unsafe { munmap(self.base, self.len.get()) };
+    }
+}
+
 pub struct DmaMapping<'a> {
     dma_handles: Vec<BorrowedFd<'a>>,
+    /// What `addrs` point into. Unmapped after `DmaMapping`'s own drop has flushed it.
+    _buffers: Vec<MappedBuffer>,
     addrs: Vec<NonNull<libc::c_void>>,
     detiled_bufs: Vec<Vec<u8>>,
     lens: Vec<usize>,
@@ -168,52 +198,24 @@ impl<'a> DmaMapping<'a> {
 
         // Offsets aren't guaranteed to page aligned, so we have to map the entire FD and then
         // do pointer arithmetic to get the right buffer.
+        let mut buffers: Vec<MappedBuffer> = vec![];
         let mut addrs: Vec<NonNull<libc::c_void>> = vec![];
         if borrowed_dma_handles.len() > 1 {
             for i in 0..offsets.len() {
-                // SAFETY: This assumes that fd is a valid DMA buffer and that our lens and offsets
-                // are correct.
-                addrs.push(unsafe {
-                    mmap(
-                        None,
-                        NonZeroUsize::new(lens[i] + offsets[i])
-                            .ok_or("Attempted to map plane of length 0!")?,
-                        if is_writable {
-                            ProtFlags::PROT_READ | ProtFlags::PROT_WRITE
-                        } else {
-                            ProtFlags::PROT_READ
-                        },
-                        MapFlags::MAP_SHARED,
-                        borrowed_dma_handles[i].as_fd(),
-                        0,
-                    )
-                    .map_err(|err| format!("Error mapping plane {err}"))?
-                    .add(offsets[i])
-                });
+                let len = lens[i] + offsets[i];
+                let buffer = MappedBuffer::new(borrowed_dma_handles[i], len, is_writable)?;
+                // SAFETY: the plane starts within the buffer just mapped.
+                addrs.push(unsafe { buffer.base.add(offsets[i]) });
+                buffers.push(buffer);
             }
         } else {
-            let total_size = NonZeroUsize::new(lens.iter().sum::<usize>() + offsets[0])
-                .ok_or("Attempted to map VideoFrame of length 0")?;
-            // SAFETY: This assumes that fd is a valid DMA buffer and that our lens and offsets are
-            // correct.
-            unsafe {
-                let base_addr = mmap(
-                    None,
-                    total_size,
-                    if is_writable {
-                        ProtFlags::PROT_READ | ProtFlags::PROT_WRITE
-                    } else {
-                        ProtFlags::PROT_READ
-                    },
-                    MapFlags::MAP_SHARED,
-                    borrowed_dma_handles[0].as_fd(),
-                    0,
-                )
-                .map_err(|err| format!("Error mapping plane {err}"))?;
-                for i in 0..offsets.len() {
-                    addrs.push(base_addr.add(offsets[i]));
-                }
+            let len = lens.iter().sum::<usize>() + offsets[0];
+            let buffer = MappedBuffer::new(borrowed_dma_handles[0], len, is_writable)?;
+            for offset in &offsets {
+                // SAFETY: every plane starts within the buffer just mapped.
+                addrs.push(unsafe { buffer.base.add(*offset) });
             }
+            buffers.push(buffer);
         }
 
         let mut detiled_bufs = vec![];
@@ -242,6 +244,7 @@ impl<'a> DmaMapping<'a> {
 
         Ok(DmaMapping {
             dma_handles: borrowed_dma_handles.clone(),
+            _buffers: buffers,
             addrs: addrs,
             detiled_bufs: detiled_bufs,
             lens: lens.clone(),
@@ -323,8 +326,6 @@ impl<'a> Drop for DmaMapping<'a> {
             }
 
             fence(Ordering::SeqCst);
-
-            let _ = zip(self.addrs.iter(), self.lens.iter()).map(|x| munmap(*x.0, *x.1).unwrap());
         }
     }
 }

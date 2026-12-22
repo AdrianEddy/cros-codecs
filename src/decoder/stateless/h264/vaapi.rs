@@ -42,6 +42,13 @@ use crate::video_frame::VideoFrame;
 use crate::Rect;
 use crate::Resolution;
 
+#[cfg(test)]
+mod frame_num_gap_tests;
+
+/// The picture is marked as "non-existing" (8.2.5.2). libva defines this flag
+/// since December 2025, so the bindings may not have it yet.
+const VA_PICTURE_H264_NON_EXISTING: u32 = 0x20;
+
 impl VaStreamInfo for &Rc<Sps> {
     fn va_profile(&self) -> anyhow::Result<i32> {
         let profile_idc = self.profile_idc;
@@ -156,6 +163,10 @@ fn fill_va_h264_pic(
         h264_pic.frame_num
     };
 
+    if h264_pic.nonexisting {
+        flags |= VA_PICTURE_H264_NON_EXISTING;
+    }
+
     let top_field_order_cnt;
     let bottom_field_order_cnt;
 
@@ -267,6 +278,23 @@ fn build_pic_param<V: VideoFrame>(
         let pic = fill_va_h264_pic(&ref_pic, surface_id, true);
         va_refs.push(pic);
     }
+
+    // The frames inferred for a gap in frame_num hold places in the sliding
+    // window and can be the target of an MMCO. AMD's decoder does the reference
+    // marking itself: if it isn't told about them, it keeps different references
+    // than the stream does.
+    //
+    // They have no surface, and Mesa stops reading at the first entry without
+    // one, so they name the current surface. They go last, because drivers look
+    // references up by surface and take the first match.
+    let free_entries = 16usize.saturating_sub(va_refs.len());
+    va_refs.extend(
+        dpb.short_term_refs_iter()
+            .map(|handle| handle.pic.borrow())
+            .filter(|pic| pic.nonexisting && !pic.is_second_field())
+            .take(free_entries)
+            .map(|pic| fill_va_h264_pic(&pic, current_surface_id, true)),
+    );
 
     for _ in va_refs.len()..16 {
         va_refs.push(build_invalid_va_h264_pic());

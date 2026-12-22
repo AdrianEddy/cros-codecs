@@ -12,6 +12,7 @@ use anyhow::anyhow;
 use crate::codec::av1::parser::FrameHeaderObu;
 use crate::codec::av1::parser::FrameObu;
 use crate::codec::av1::parser::FrameType;
+use crate::codec::av1::parser::Obu;
 use crate::codec::av1::parser::ObuAction;
 use crate::codec::av1::parser::ObuType;
 use crate::codec::av1::parser::ParsedObu;
@@ -21,6 +22,7 @@ use crate::codec::av1::parser::TileGroupObu;
 use crate::codec::av1::parser::NUM_REF_FRAMES;
 use crate::decoder::stateless::DecodeError;
 use crate::decoder::stateless::DecodingState;
+use crate::decoder::stateless::NewPictureError;
 use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::StatelessBackendResult;
 use crate::decoder::stateless::StatelessCodec;
@@ -123,6 +125,10 @@ pub struct AV1DecoderState<H: DecodedHandle, P> {
     /// The reference frames in use.
     reference_frames: [Option<H>; NUM_REF_FRAMES],
 
+    /// The reference slots a frame that was not decoded would have refreshed, bit `i` for slot
+    /// `i`: each still holds the frame before it, which no frame after it means.
+    lost_references: u32,
+
     /// Keeps track of the last values seen for negotiation purposes.
     stream_info: Option<StreamInfo>,
 
@@ -147,10 +153,67 @@ where
         Self {
             parser: Default::default(),
             reference_frames: Default::default(),
+            lost_references: 0,
             stream_info: Default::default(),
             current_pic: Default::default(),
             frame_count: Default::default(),
             highest_spatial_layer: Default::default(),
+        }
+    }
+}
+
+/// Every reference slot, as a bit each.
+const ALL_REFERENCES: u32 = (1 << NUM_REF_FRAMES) - 1;
+
+impl<H, P> AV1DecoderState<H, P>
+where
+    H: DecodedHandle,
+{
+    /// The frame of `header` is not decoded: the slots it refreshes are lost, and what the parser
+    /// keeps of the frames in them moves on, as the headers after it are coded against it.
+    fn lose_frame(&mut self, header: &FrameHeaderObu) {
+        self.lost_references |= header.refresh_frame_flags;
+        if self.parser.ref_frame_update(header).is_err() {
+            self.lost_references = ALL_REFERENCES;
+        }
+    }
+
+    /// A fault ends the unit being decoded: the caller cannot tell where in it to go on, and drops
+    /// the rest. Unless the frame at fault was the last of it, with its header read (`frame_known`:
+    /// that frame is accounted for, or is the current one), which slots were lost is unknown: any.
+    fn drop_unit(&mut self, frame_known: bool) {
+        if let Some(CurrentPicState::RegularFrame { header, .. }) = self.current_pic.take() {
+            self.lose_frame(&header);
+        }
+        if !frame_known {
+            self.lost_references = ALL_REFERENCES;
+        }
+        self.parser.abandon_frame();
+    }
+
+    /// The error for a unit the parser refused with `why`. A header after a lost frame is read
+    /// against what the parser keeps of the frame before that one, and may be refused for it.
+    fn refused(&self, why: String) -> DecodeError {
+        match self.lost_references {
+            0 => DecodeError::ParseFrameError(why),
+            _ => DecodeError::LostReferences(anyhow!(why)),
+        }
+    }
+
+    /// Refuse the frame of `header` if it shows or refers to a lost one.
+    fn check_references(&self, header: &FrameHeaderObu) -> Result<(), DecodeError> {
+        let used = if header.show_existing_frame {
+            1 << header.frame_to_show_map_idx
+        } else if header.frame_is_intra {
+            0
+        } else {
+            header.ref_frame_idx.iter().fold(0, |used, slot| used | 1 << slot)
+        };
+        match used & self.lost_references {
+            0 => Ok(()),
+            lost => Err(DecodeError::LostReferences(anyhow!(
+                "the frame uses reference slots {lost:#010b}, whose frames were not decoded"
+            ))),
         }
     }
 }
@@ -184,6 +247,10 @@ where
     ) -> Result<(), DecodeError> {
         log::debug!("Processing frame {} with timestamp {}", self.codec.frame_count, timestamp);
 
+        self.codec
+            .check_references(&frame_header)
+            .inspect_err(|_| self.codec.lose_frame(&frame_header))?;
+
         if frame_header.show_existing_frame {
             let ref_frame = self.codec.reference_frames
                 [frame_header.frame_to_show_map_idx as usize]
@@ -197,14 +264,23 @@ where
             });
         } else if let Some(stream_info) = &self.codec.stream_info {
             let mut backend_picture =
-                self.backend.new_picture(&frame_header, timestamp, alloc_cb)?;
+                match self.backend.new_picture(&frame_header, timestamp, alloc_cb) {
+                    Ok(picture) => picture,
+                    Err(e) => {
+                        if matches!(e, NewPictureError::BackendError(_)) {
+                            self.codec.lose_frame(&frame_header);
+                        }
+                        return Err(e.into());
+                    }
+                };
 
-            self.backend.begin_picture(
+            let begun = self.backend.begin_picture(
                 &mut backend_picture,
                 stream_info,
                 &frame_header,
                 &self.codec.reference_frames,
-            )?;
+            );
+            begun.inspect_err(|_| self.codec.lose_frame(&frame_header))?;
 
             self.codec.current_pic = Some(CurrentPicState::RegularFrame {
                 header: frame_header.clone(),
@@ -255,10 +331,11 @@ where
 
         let (handle, header) = match picture {
             Some(CurrentPicState::RegularFrame { header, backend_picture }) => {
-                let handle = self.backend.submit_picture(backend_picture)?;
+                let submitted = self.backend.submit_picture(backend_picture);
+                let handle = submitted.inspect_err(|_| self.codec.lose_frame(&header))?;
 
                 if self.blocking_mode == BlockingMode::Blocking {
-                    handle.sync()?;
+                    handle.sync().inspect_err(|_| self.codec.lose_frame(&header))?;
                 }
                 (handle, header)
             }
@@ -292,6 +369,7 @@ where
                         self.codec.frame_count
                     );
                     self.codec.reference_frames[i] = Some(handle.clone());
+                    self.codec.lost_references &= !(1 << i);
                 }
 
                 refresh_frame_flags >>= 1;
@@ -319,40 +397,17 @@ where
         self.codec.frame_count += 1;
         Ok(())
     }
-}
 
-impl<B> StatelessVideoDecoder for StatelessDecoder<Av1, B>
-where
-    B: StatelessAV1DecoderBackend,
-    B::Handle: Clone + 'static,
-{
-    type Handle = B::Handle;
-
-    /// Decode an AV1 stream.
-    ///
-    /// `bitstream` should initially be submitted as a whole temporal unit, however a call to this
-    /// method will only consume a single OBU. The caller must be careful to check the return value
-    /// and resubmit the remainder if the whole bitstream has not been consumed.
-    fn decode(
+    /// Process one OBU of a temporal unit, `last_of_unit` when nothing of the unit follows it.
+    fn process_obu(
         &mut self,
         timestamp: u64,
-        bitstream: &[u8],
+        obu: Obu,
+        last_of_unit: bool,
         alloc_cb: &mut dyn FnMut() -> Option<
             <<B as StatelessDecoderBackend>::Handle as DecodedHandle>::Frame,
         >,
-    ) -> Result<usize, DecodeError> {
-        let obu = match self
-            .codec
-            .parser
-            .read_obu(bitstream)
-            .map_err(|err| DecodeError::ParseFrameError(err))?
-        {
-            ObuAction::Process(obu) => obu,
-            // This OBU should be dropped.
-            ObuAction::Drop(length) => return Ok(length as usize),
-        };
-        let obu_length = obu.bytes_used;
-
+    ) -> Result<(), DecodeError> {
         let is_decode_op = matches!(
             obu.header.obu_type,
             ObuType::Frame | ObuType::FrameHeader | ObuType::TileGroup
@@ -366,7 +421,7 @@ where
                 /* otherwise... */
                 DecodingState::AwaitingStreamInfo => {
                     /* Skip input until we get information from the stream. */
-                    return Ok(obu_length);
+                    return Ok(());
                 }
                 /* Ask the client to confirm the format before we can process this. */
                 DecodingState::FlushingForDRC | DecodingState::AwaitingFormat(_) => {
@@ -390,7 +445,7 @@ where
 
                     /* we can only resume from key frames */
                     if !is_key_frame {
-                        return Ok(obu_length);
+                        return Ok(());
                     } else {
                         self.decoding_state = DecodingState::Decoding;
                     }
@@ -402,7 +457,12 @@ where
 
         match self.codec.parser.parse_obu(obu).map_err(|err| DecodeError::ParseFrameError(err))? {
             ParsedObu::SequenceHeader(sequence) => {
-                let sequence_differs = match &self.codec.stream_info {
+                // The sequence in force is the one awaiting the client's confirmation, if any.
+                let stream_info = match &self.decoding_state {
+                    DecodingState::AwaitingFormat(awaited) => Some(awaited),
+                    _ => self.codec.stream_info.as_ref(),
+                };
+                let sequence_differs = match stream_info {
                     Some(old_stream_info) => *old_stream_info.seq_header != *sequence,
                     None => true,
                 };
@@ -505,16 +565,69 @@ where
         }
 
         /* Submit the last frame if we have reached the end of the temporal unit. */
-        if bitstream.len() == obu_length && self.codec.current_pic.is_some() {
+        if last_of_unit && self.codec.current_pic.is_some() {
             self.submit_frame(timestamp)?;
         }
 
-        Ok(obu_length)
+        Ok(())
+    }
+}
+
+impl<B> StatelessVideoDecoder for StatelessDecoder<Av1, B>
+where
+    B: StatelessAV1DecoderBackend,
+    B::Handle: Clone + 'static,
+{
+    type Handle = B::Handle;
+
+    /// Decode an AV1 stream.
+    ///
+    /// `bitstream` should initially be submitted as a whole temporal unit, however a call to this
+    /// method will only consume a single OBU. The caller must be careful to check the return value
+    /// and resubmit the remainder if the whole bitstream has not been consumed.
+    fn decode(
+        &mut self,
+        timestamp: u64,
+        bitstream: &[u8],
+        alloc_cb: &mut dyn FnMut() -> Option<
+            <<B as StatelessDecoderBackend>::Handle as DecodedHandle>::Frame,
+        >,
+    ) -> Result<usize, DecodeError> {
+        let obu = match self.codec.parser.read_obu(bitstream) {
+            Ok(ObuAction::Process(obu)) => obu,
+            // This OBU should be dropped.
+            Ok(ObuAction::Drop(length)) => return Ok(length as usize),
+            Err(why) => {
+                let refused = self.codec.refused(why);
+                self.codec.drop_unit(false);
+                return Err(refused);
+            }
+        };
+        let obu_length = obu.bytes_used;
+        let last_of_unit = bitstream.len() == obu_length;
+
+        match self.process_obu(timestamp, obu, last_of_unit, alloc_cb) {
+            Ok(()) => Ok(obu_length),
+            // The OBU comes again.
+            Err(e @ (DecodeError::NotEnoughOutputBuffers(_) | DecodeError::CheckEvents)) => Err(e),
+            Err(DecodeError::ParseFrameError(why)) => {
+                let refused = self.codec.refused(why);
+                self.codec.drop_unit(false);
+                Err(refused)
+            }
+            Err(e) => {
+                self.codec.drop_unit(last_of_unit);
+                Err(e)
+            }
+        }
     }
 
     fn flush(&mut self) -> Result<(), super::DecodeError> {
         // Note: all the submitted frames are already in the ready queue.
         self.codec.reference_frames = Default::default();
+        self.codec.lost_references = 0;
+        self.codec.current_pic = None;
+        self.codec.parser.abandon_frame();
         self.decoding_state = DecodingState::Reset;
 
         Ok(())

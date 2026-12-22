@@ -67,6 +67,10 @@ impl<V: VideoFrame> DecodedHandleTrait for VaapiDecodedHandle<V> {
         Resolution::from(self.picture.borrow().visible)
     }
 
+    fn visible_rect(&self) -> Rect {
+        self.picture.borrow().visible
+    }
+
     fn timestamp(&self) -> u64 {
         self.timestamp
     }

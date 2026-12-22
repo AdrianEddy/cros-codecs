@@ -48,6 +48,7 @@ use cros_codecs::video_frame::Y_PLANE;
 use cros_codecs::DecodedFormat;
 use cros_codecs::EncodedFormat;
 use cros_codecs::Fourcc;
+use cros_codecs::Resolution;
 
 use crate::md5::md5_digest;
 use crate::md5::MD5Context;
@@ -109,15 +110,25 @@ fn main() {
     };
     let stream_mode = Some(Md5Computation::Stream) == args.compute_md5;
 
-    let gbm_device = Arc::new(
-        GbmDevice::open(PathBuf::from("/dev/dri/renderD128")).expect("Could not open GBM device!"),
-    );
+    let gbm_device_path = args
+        .gbm_device
+        .clone()
+        .or_else(|| args.libva_device.clone())
+        .unwrap_or_else(|| PathBuf::from("/dev/dri/renderD128"));
+    let gbm_device =
+        Arc::new(GbmDevice::open(gbm_device_path).expect("Could not open GBM device!"));
     let framepool = Arc::new(Mutex::new(FramePool::new(move |stream_info: &StreamInfo| {
+        // The whole surface the decoder writes, which each job's `visible_rect` crops: decoders
+        // write whole blocks, and a VP9 or AV1 coded size may end inside one.
+        let surface_resolution = Resolution {
+            width: align_up(stream_info.coded_resolution.width, 16),
+            height: align_up(stream_info.coded_resolution.height, 16),
+        };
         <Arc<GbmDevice> as Clone>::clone(&gbm_device)
             .new_frame(
                 Fourcc::from(b"NV12"),
-                stream_info.display_resolution,
-                stream_info.coded_resolution,
+                surface_resolution,
+                surface_resolution,
                 GbmUsage::Decode,
             )
             .expect("Could not allocate frame for frame pool!")
@@ -139,9 +150,14 @@ fn main() {
         if args.output.is_none() && args.compute_md5.is_none() && args.golden.is_none() {
             return;
         }
-        let width = job.output.as_ref().unwrap().resolution().width as usize;
-        let height = job.output.as_ref().unwrap().resolution().height as usize;
-        let luma_size = job.output.as_ref().unwrap().resolution().get_area();
+        let [x, y, width, height] = [
+            job.visible_rect.x,
+            job.visible_rect.y,
+            job.visible_rect.width,
+            job.visible_rect.height,
+        ]
+        .map(|v| v as usize);
+        let luma_size = width * height;
         let chroma_size = align_up(width, 2) / 2 * align_up(height, 2) / 2;
         let mut frame_data: Vec<u8> = vec![0; luma_size + 2 * chroma_size];
         let (dst_y, dst_uv) = frame_data.split_at_mut(luma_size);
@@ -151,12 +167,13 @@ fn main() {
             let src_mapping =
                 job.output.as_ref().unwrap().map().expect("Failed to map output frame!");
             let src_planes = src_mapping.get();
+            // 4:2:0 cropping moves by whole chroma samples, so x and y are even.
             nv12_to_i420(
-                src_planes[Y_PLANE],
+                &src_planes[Y_PLANE][y * src_pitches[Y_PLANE] + x..],
                 src_pitches[Y_PLANE],
                 dst_y,
                 width,
-                src_planes[UV_PLANE],
+                &src_planes[UV_PLANE][y / 2 * src_pitches[UV_PLANE] + x..],
                 src_pitches[UV_PLANE],
                 dst_u,
                 align_up(width, 2) / 2,
@@ -234,7 +251,7 @@ fn main() {
     while decoder.is_alive() {
         thread::sleep(Duration::from_millis(10));
     }
-    decoder.stop();
+    assert!(decoder.stop() == C2Status::C2Ok, "The decoder's thread panicked.");
 
     assert!((*frames_needed).load(Ordering::SeqCst) == 0, "Not all frames were output.");
 

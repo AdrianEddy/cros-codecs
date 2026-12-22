@@ -43,21 +43,24 @@ impl PictureData {
     /// to 0.
     ///
     /// This will also call the picture order count process (clause 8.3.1) to
-    /// correctly initialize the POC values.
+    /// correctly initialize the POC values. A picture whose POC leaves the 32 bits
+    /// that clause bounds it to is an error.
     pub fn new_from_slice(
         slice: &Slice,
         first_picture_in_bitstream: bool,
         first_picture_after_eos: bool,
         prev_tid0_pic: Option<&PictureData>,
         max_pic_order_cnt_lsb: i32,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let hdr = &slice.header;
         let nalu_type = slice.nalu.header.type_;
 
         // We assume HandleCraAsBlafFLag == 0, as it is only set through
         // external means, which we do not provide.
 
-        let mut pic_order_cnt_msb = 0;
+        // 8.3.1 bounds PicOrderCntVal to 32 bits, not the sums on the way to it:
+        // they are taken in a wider type.
+        let mut pic_order_cnt_msb = 0i64;
         let slice_pic_order_cnt_lsb: i32 = hdr.pic_order_cnt_lsb.into();
 
         // Compute the output flags:
@@ -83,22 +86,30 @@ impl PictureData {
             if let Some(prev_tid0_pic) = prev_tid0_pic {
                 // Equation (8-1)
                 let prev_pic_order_cnt_lsb = prev_tid0_pic.slice_pic_order_cnt_lsb;
-                let prev_pic_order_cnt_msb = prev_tid0_pic.pic_order_cnt_msb;
+                let prev_pic_order_cnt_msb = i64::from(prev_tid0_pic.pic_order_cnt_msb);
                 if (slice_pic_order_cnt_lsb < prev_pic_order_cnt_lsb)
                     && (prev_pic_order_cnt_lsb - slice_pic_order_cnt_lsb)
                         >= (max_pic_order_cnt_lsb / 2)
                 {
-                    pic_order_cnt_msb = prev_pic_order_cnt_msb + max_pic_order_cnt_lsb;
+                    pic_order_cnt_msb = prev_pic_order_cnt_msb + i64::from(max_pic_order_cnt_lsb);
                 } else if (slice_pic_order_cnt_lsb > prev_pic_order_cnt_lsb)
                     && (slice_pic_order_cnt_lsb - prev_pic_order_cnt_lsb)
                         > (max_pic_order_cnt_lsb / 2)
                 {
-                    pic_order_cnt_msb = prev_pic_order_cnt_msb - max_pic_order_cnt_lsb;
+                    pic_order_cnt_msb = prev_pic_order_cnt_msb - i64::from(max_pic_order_cnt_lsb);
                 } else {
                     pic_order_cnt_msb = prev_pic_order_cnt_msb;
                 }
             }
         }
+
+        // Equation (8-2)
+        let pic_order_cnt_val = pic_order_cnt_msb + i64::from(slice_pic_order_cnt_lsb);
+
+        let pic_order_cnt_msb = i32::try_from(pic_order_cnt_msb)
+            .map_err(|_| format!("PicOrderCntMsb {pic_order_cnt_msb} is out of range"))?;
+        let pic_order_cnt_val = i32::try_from(pic_order_cnt_val)
+            .map_err(|_| format!("PicOrderCntVal {pic_order_cnt_val} is out of range"))?;
 
         // Compute whether this picture will be a valid prevTid0Pic, i.e.:
         //
@@ -119,7 +130,7 @@ impl PictureData {
                 false
             };
 
-        Self {
+        Ok(Self {
             nalu_type,
             no_rasl_output_flag,
             no_output_of_prior_pics_flag,
@@ -127,14 +138,13 @@ impl PictureData {
             valid_for_prev_tid0_pic,
             slice_pic_order_cnt_lsb,
             pic_order_cnt_msb,
-            // Equation (8-2)
-            pic_order_cnt_val: pic_order_cnt_msb + slice_pic_order_cnt_lsb,
+            pic_order_cnt_val,
             first_picture_after_eos,
             reference: Default::default(),
             pic_latency_cnt: 0,
             needed_for_output: false,
             short_term_ref_pic_set_size_bits: hdr.st_rps_bits,
-        }
+        })
     }
 
     /// Whether the current picture is a reference, either ShortTerm or LongTerm.

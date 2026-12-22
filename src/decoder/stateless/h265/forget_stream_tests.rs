@@ -6,8 +6,7 @@
 //! what comes next as a new decoder does. A flush alone keeps the stream's parameter sets, which
 //! a seek within the stream resumes under: a picture that names a parameter set its own bitstream
 //! never brought then decodes under the stream's before it, and a stream of another format is
-//! negotiated at its first picture's slice, after which only an IDR picture resumes decoding, so a
-//! CRA picture there is dropped.
+//! negotiated at its first picture's slice, not at its sequence header.
 //!
 //! The decoder runs on the host-only backend (`host_backend`), which decodes nothing and numbers
 //! the pictures it is asked for, fed one NAL unit at a time. Streams: `64x64-I.h265` (one IDR
@@ -42,8 +41,8 @@ use crate::decoder::DecodedHandle;
 use crate::decoder::DecoderEvent;
 use crate::Resolution;
 
-const STILL: &[u8] = include_bytes!("../../../codec/h265/test_data/64x64-I.h265");
-const VIDEO: &[u8] = include_bytes!("../../../codec/h265/test_data/test-25fps.h265");
+pub(super) const STILL: &[u8] = include_bytes!("../../../codec/h265/test_data/64x64-I.h265");
+pub(super) const VIDEO: &[u8] = include_bytes!("../../../codec/h265/test_data/test-25fps.h265");
 const CRA: &[u8] = include_bytes!("../../../codec/h265/test_data/64x64-IDR-P-CRA.h265");
 
 impl StatelessDecoderBackendPicture<H265> for HostBackend {
@@ -94,9 +93,9 @@ impl StatelessH265DecoderBackend for HostBackend {
     }
 }
 
-type Decoder = StatelessDecoder<H265, HostBackend>;
+pub(super) type Decoder = StatelessDecoder<H265, HostBackend>;
 
-fn new_decoder() -> Decoder {
+pub(super) fn new_decoder() -> Decoder {
     Decoder::new(HostBackend::default(), BlockingMode::Blocking)
         .expect("a decoder on the host backend")
 }
@@ -104,7 +103,7 @@ fn new_decoder() -> Decoder {
 /// The NAL units of `stream`'s picture `index` (in decoding order; each picture of these streams
 /// is one slice segment) and of the parameter sets and SEI after the picture before it, each
 /// behind a four-byte start code, but those of the types `without`.
-fn picture(stream: &[u8], index: usize, without: &[NaluType]) -> Vec<Vec<u8>> {
+pub(super) fn picture(stream: &[u8], index: usize, without: &[NaluType]) -> Vec<Vec<u8>> {
     let mut cursor = Cursor::new(stream);
     let (mut units, mut seen) = (Vec::new(), 0);
     while let Ok(nalu) = Nalu::next(&mut cursor) {
@@ -127,9 +126,9 @@ fn picture(stream: &[u8], index: usize, without: &[NaluType]) -> Vec<Vec<u8>> {
 /// What a decoder answered: the timestamps of the pictures it output, in order, and how many
 /// sequences it negotiated (its `FormatChanged` events).
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Outputs {
-    pictures: Vec<u64>,
-    sequences: usize,
+pub(super) struct Outputs {
+    pub(super) pictures: Vec<u64>,
+    pub(super) sequences: usize,
 }
 
 /// Take every event `decoder` holds into `outputs`; whether it held one.
@@ -147,7 +146,7 @@ fn take_events(decoder: &mut Decoder, outputs: &mut Outputs) -> bool {
 
 /// Feed `units` to `decoder` under `timestamp`, one NAL unit per call, taking the events a unit
 /// waits for; the first error ends it.
-fn feed(
+pub(super) fn feed(
     decoder: &mut Decoder,
     timestamp: u64,
     units: &[Vec<u8>],
@@ -169,7 +168,7 @@ fn feed(
 }
 
 /// [`feed`], then flush the decoder and take what it outputs.
-fn decode(
+pub(super) fn decode(
     decoder: &mut Decoder,
     timestamp: u64,
     units: &[Vec<u8>],

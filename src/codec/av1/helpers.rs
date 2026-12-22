@@ -153,13 +153,12 @@ pub fn round2(x: u32, n: u32) -> u32 {
 }
 
 /// Implements Round2Signed. See 4.7: mathematical functions.
-pub fn round2signed(x: i32, n: u32) -> Result<i32, String> {
-    if x >= 0 {
-        i32::try_from(round2(x as u32, n)).map_err(|e| e.to_string())
+pub fn round2signed(x: i64, n: u32) -> i64 {
+    let magnitude = (x.abs() + (1 << (n - 1))) >> n;
+    if x < 0 {
+        -magnitude
     } else {
-        let x = x as i64;
-        let val = i32::try_from(round2(-x as u32, n)).map_err(|e| e.to_string())?;
-        Ok(-val)
+        magnitude
     }
 }
 

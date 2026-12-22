@@ -96,10 +96,8 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    /// Read up to 31 bits from the stream. Note that we don't want to read 32
-    /// bits even though we're returning a u32 because that would break the
-    /// read_bits_signed() function. 31 bits should be overkill for compressed
-    /// header parsing anyway.
+    /// Read up to 31 bits from the stream. 31 bits should be overkill for
+    /// compressed header parsing.
     pub fn read_bits<U: TryFrom<u32>>(&mut self, num_bits: usize) -> Result<U, String> {
         if num_bits > 31 {
             return Err(ReadBitsError::TooManyBitsRequested(num_bits).to_string());
@@ -118,19 +116,6 @@ impl<'a> BitReader<'a> {
         out &= (1 << num_bits) - 1;
         self.num_remaining_bits_in_curr_byte -= bits_left;
         self.position += num_bits as u64;
-
-        U::try_from(out).map_err(|_| ReadBitsError::ConversionFailed.to_string())
-    }
-
-    /// Reads a two's complement signed integer of length |num_bits|.
-    pub fn read_bits_signed<U: TryFrom<i32>>(&mut self, num_bits: usize) -> Result<U, String> {
-        let mut out: i32 = self
-            .read_bits::<u32>(num_bits)?
-            .try_into()
-            .map_err(|_| ReadBitsError::ConversionFailed.to_string())?;
-        if out >> (num_bits - 1) != 0 {
-            out |= -1i32 ^ ((1 << num_bits) - 1);
-        }
 
         U::try_from(out).map_err(|_| ReadBitsError::ConversionFailed.to_string())
     }
@@ -232,12 +217,14 @@ impl<'a> BitReader<'a> {
     /// integers to negative numbers. The least significant bit indicates the
     /// sign. See H264 Annex B specification 9.1.1 for details.
     pub fn read_se<U: TryFrom<i32>>(&mut self) -> Result<U, String> {
-        let ue = self.read_ue::<u32>()? as i32;
+        let ue = self.read_ue::<u32>()?;
+        // `read_ue` returns 2^32 - 2 at most, so half of it fits 31 bits.
+        let magnitude = ue.div_ceil(2) as i32;
 
         if ue % 2 == 0 {
-            Ok(U::try_from(-(ue / 2)).map_err(|_| String::from("Conversion error"))?)
+            Ok(U::try_from(-magnitude).map_err(|_| String::from("Conversion error"))?)
         } else {
-            Ok(U::try_from(ue / 2 + 1).map_err(|_| String::from("Conversion error"))?)
+            Ok(U::try_from(magnitude).map_err(|_| String::from("Conversion error"))?)
         }
     }
 
@@ -559,6 +546,10 @@ impl<W: Write> Drop for BitWriter<W> {
 }
 
 #[cfg(test)]
+#[path = "read_se_tests.rs"]
+mod read_se_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -773,11 +764,5 @@ mod tests {
         assert_eq!(reader.read_bits::<u32>(8).unwrap(), 0x00);
         assert_eq!(reader.read_bits::<u32>(8).unwrap(), 0x00);
         assert_eq!(reader.read_bits::<u32>(8).unwrap(), 0x01);
-    }
-
-    #[test]
-    fn read_signed_bits() {
-        let mut reader = BitReader::new(&[0b1111_0000], false);
-        assert_eq!(reader.read_bits_signed::<i32>(4).unwrap(), -1);
     }
 }

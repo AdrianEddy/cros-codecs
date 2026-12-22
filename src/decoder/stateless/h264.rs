@@ -5,9 +5,23 @@
 #[cfg(test)]
 mod drc_flush_tests;
 #[cfg(test)]
+mod frame_num_gap_tests;
+#[cfg(test)]
+mod leading_picture_tests;
+#[cfg(test)]
+mod list_command_tests;
+#[cfg(test)]
 mod mvc_tests;
 #[cfg(test)]
 mod negotiation_tests;
+#[cfg(test)]
+mod pic_order_cnt_tests;
+#[cfg(test)]
+mod pic_order_cnt_type_0_tests;
+#[cfg(test)]
+mod pic_order_cnt_type_2_tests;
+#[cfg(test)]
+mod restart_order_count_tests;
 #[cfg(feature = "v4l2")]
 mod v4l2;
 #[cfg(feature = "vaapi")]
@@ -213,6 +227,23 @@ impl Default for PrevReferencePicInfo {
 }
 
 impl PrevReferencePicInfo {
+    /// Decoding restarts after this picture. Where it does so at a picture that is not an IDR
+    /// picture, only the low bits of that picture's order count are known: count it past every
+    /// picture before the restart.
+    ///
+    /// Decoding needs the differences between the counts alone, so any base serves. But a driver
+    /// may know the pictures from before the restart still, by their counts: AMD's firmware
+    /// predicted from an IDR picture of count 0 where a picture after the restart had come to count
+    /// 0 too.
+    fn restart_order_count(&mut self) {
+        // More than any picture's distance from the ones around it, and a multiple of
+        // `MaxPicOrderCntLsb`, at most 1 << 16.
+        const STEP: i32 = 1 << 17;
+        self.has_mmco_5 = false;
+        self.pic_order_cnt_msb =
+            if self.pic_order_cnt_msb < 1 << 30 { self.pic_order_cnt_msb + STEP } else { 0 };
+    }
+
     /// Store some variables related to the previous reference picture. These
     /// will be used in the decoding of future pictures.
     fn fill(&mut self, pic: &PictureData) {
@@ -233,6 +264,18 @@ pub struct PrevPicInfo {
 }
 
 impl PrevPicInfo {
+    /// Decoding restarts after this picture: as [`PrevReferencePicInfo::restart_order_count`], for
+    /// the order counts of type 1 and 2, which `FrameNumOffset` is the base of.
+    fn restart_order_count(&mut self) {
+        // The most `MaxFrameNum` can be, so a multiple of any (D.2.8 allows no other base).
+        const STEP: u32 = 1 << 16;
+        self.has_mmco_5 = false;
+        // Type 1 may count far for each frame: start over long before that leaves 32 bits, but
+        // after more restarts than a driver holds pictures.
+        self.frame_num_offset =
+            if self.frame_num_offset < STEP << 5 { self.frame_num_offset + STEP } else { 0 };
+    }
+
     /// Store some variables related to the previous picture. These will be used
     /// in the decoding of future pictures.
     fn fill(&mut self, pic: &PictureData) {
@@ -298,6 +341,20 @@ pub struct H264DecoderState<H: DecodedHandle, P> {
     /// sequences of the views (or layers) beside the base one, which name the
     /// PPSs of those views apart from the base view's.
     subset_spses: u32,
+
+    /// The order count of the picture decoding started at, where that is no IDR picture. The ones
+    /// before it in output order that follow it in decoding order are its leading pictures, which
+    /// may refer to pictures from before the start ([`Self::is_leading`]).
+    entry_pic_order_cnt: Option<i32>,
+
+    /// A reference picture was refused or failed to decode since the last IDR picture or flush:
+    /// the pictures after it cannot be decoded.
+    reference_failed: bool,
+    /// The slices up to the next one that starts a picture are of a picture that is not decoded.
+    skip_slices: bool,
+    /// The fault that ended the picture before the one a slice starts, until that slice has been
+    /// taken ([`StatelessDecoder::process_nalu`]).
+    finish_fault: Option<DecodeError>,
 }
 
 impl<H, P> Default for H264DecoderState<H, P>
@@ -314,6 +371,10 @@ where
             max_long_term_frame_idx: Default::default(),
             current_pic: None,
             subset_spses: 0,
+            entry_pic_order_cnt: None,
+            reference_failed: false,
+            skip_slices: false,
+            finish_fault: None,
         }
     }
 }
@@ -340,6 +401,13 @@ enum FindFirstFieldError {
     ExpectedComplementaryField(Field, Field),
     #[error("the previous field's frame_num value {0} differs from the current one's {1}")]
     FrameNumDiffers(u32, u32),
+}
+
+/// A field order count, which 8.2.1 bounds to 32 bits. The sums on the way to it have no such
+/// bound: they are taken in a wider type.
+fn field_order_cnt(order_cnt: impl Into<i128>) -> anyhow::Result<i32> {
+    let order_cnt = order_cnt.into();
+    i32::try_from(order_cnt).map_err(|_| anyhow!("field order count {order_cnt} is out of range"))
 }
 
 impl<H, P> H264DecoderState<H, P>
@@ -369,35 +437,40 @@ where
                     prev_pic_order_cnt_lsb = self.prev_ref_pic_info.pic_order_cnt_lsb;
                 }
 
-                let max_pic_order_cnt_lsb = 1 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
+                let prev_pic_order_cnt_msb = i64::from(prev_pic_order_cnt_msb);
+                let prev_pic_order_cnt_lsb = i64::from(prev_pic_order_cnt_lsb);
+                let pic_order_cnt_lsb = i64::from(pic.pic_order_cnt_lsb);
+                let max_pic_order_cnt_lsb = 1i64 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
 
-                pic.pic_order_cnt_msb = if (pic.pic_order_cnt_lsb
-                    < self.prev_ref_pic_info.pic_order_cnt_lsb)
-                    && (prev_pic_order_cnt_lsb - pic.pic_order_cnt_lsb >= max_pic_order_cnt_lsb / 2)
+                // (8-3) in the spec.
+                let pic_order_cnt_msb = if (pic_order_cnt_lsb < prev_pic_order_cnt_lsb)
+                    && (prev_pic_order_cnt_lsb - pic_order_cnt_lsb >= max_pic_order_cnt_lsb / 2)
                 {
                     prev_pic_order_cnt_msb + max_pic_order_cnt_lsb
-                } else if (pic.pic_order_cnt_lsb > prev_pic_order_cnt_lsb)
-                    && (pic.pic_order_cnt_lsb - prev_pic_order_cnt_lsb > max_pic_order_cnt_lsb / 2)
+                } else if (pic_order_cnt_lsb > prev_pic_order_cnt_lsb)
+                    && (pic_order_cnt_lsb - prev_pic_order_cnt_lsb > max_pic_order_cnt_lsb / 2)
                 {
                     prev_pic_order_cnt_msb - max_pic_order_cnt_lsb
                 } else {
                     prev_pic_order_cnt_msb
                 };
+                pic.pic_order_cnt_msb = i32::try_from(pic_order_cnt_msb)
+                    .map_err(|_| anyhow!("PicOrderCntMsb {pic_order_cnt_msb} is out of range"))?;
 
-                if !matches!(pic.field, Field::Bottom) {
-                    pic.top_field_order_cnt = pic.pic_order_cnt_msb + pic.pic_order_cnt_lsb;
-                }
+                let order_cnt = pic_order_cnt_msb + pic_order_cnt_lsb;
 
-                if !matches!(pic.field, Field::Top) {
-                    if matches!(pic.field, Field::Frame) {
+                match pic.field {
+                    Field::Frame => {
+                        pic.top_field_order_cnt = field_order_cnt(order_cnt)?;
                         pic.bottom_field_order_cnt =
-                            pic.top_field_order_cnt + pic.delta_pic_order_cnt_bottom;
-                    } else {
-                        pic.bottom_field_order_cnt = pic.pic_order_cnt_msb + pic.pic_order_cnt_lsb;
+                            field_order_cnt(order_cnt + i64::from(pic.delta_pic_order_cnt_bottom))?;
                     }
+                    Field::Top => pic.top_field_order_cnt = field_order_cnt(order_cnt)?,
+                    Field::Bottom => pic.bottom_field_order_cnt = field_order_cnt(order_cnt)?,
                 }
             }
 
+            // Spec 8.2.1.2
             1 => {
                 if self.prev_pic_info.has_mmco_5 {
                     self.prev_pic_info.frame_num_offset = 0;
@@ -406,14 +479,18 @@ where
                 if matches!(pic.is_idr, IsIdr::Yes { .. }) {
                     pic.frame_num_offset = 0;
                 } else if self.prev_pic_info.frame_num > pic.frame_num {
-                    pic.frame_num_offset =
-                        self.prev_pic_info.frame_num_offset + sps.max_frame_num();
+                    pic.frame_num_offset = self
+                        .prev_pic_info
+                        .frame_num_offset
+                        .checked_add(sps.max_frame_num())
+                        .ok_or_else(|| anyhow!("FrameNumOffset is out of range"))?;
                 } else {
                     pic.frame_num_offset = self.prev_pic_info.frame_num_offset;
                 }
 
-                let mut abs_frame_num = if sps.num_ref_frames_in_pic_order_cnt_cycle != 0 {
-                    pic.frame_num_offset + pic.frame_num
+                let num_ref_frames_in_cycle = u64::from(sps.num_ref_frames_in_pic_order_cnt_cycle);
+                let mut abs_frame_num = if num_ref_frames_in_cycle != 0 {
+                    u64::from(pic.frame_num_offset) + u64::from(pic.frame_num)
                 } else {
                     0
                 };
@@ -422,43 +499,43 @@ where
                     abs_frame_num -= 1;
                 }
 
-                let mut expected_pic_order_cnt = 0;
+                // 8.2.1 bounds the field order counts to 32 bits, not the sums on the way to
+                // them: `i128` holds those for any values of the syntax elements.
+                let mut expected_pic_order_cnt = 0i128;
 
                 if abs_frame_num > 0 {
-                    if sps.num_ref_frames_in_pic_order_cnt_cycle == 0 {
-                        return Err(anyhow!("Invalid num_ref_frames_in_pic_order_cnt_cycle"));
-                    }
-
-                    let pic_order_cnt_cycle_cnt =
-                        (abs_frame_num - 1) / sps.num_ref_frames_in_pic_order_cnt_cycle as u32;
+                    let pic_order_cnt_cycle_cnt = (abs_frame_num - 1) / num_ref_frames_in_cycle;
                     let frame_num_in_pic_order_cnt_cycle =
-                        (abs_frame_num - 1) % sps.num_ref_frames_in_pic_order_cnt_cycle as u32;
-                    expected_pic_order_cnt =
-                        pic_order_cnt_cycle_cnt as i32 * sps.expected_delta_per_pic_order_cnt_cycle;
+                        ((abs_frame_num - 1) % num_ref_frames_in_cycle) as usize;
 
-                    assert!(frame_num_in_pic_order_cnt_cycle < 255);
-
-                    for i in 0..sps.num_ref_frames_in_pic_order_cnt_cycle {
-                        expected_pic_order_cnt += sps.offset_for_ref_frame[i as usize];
+                    expected_pic_order_cnt = i128::from(pic_order_cnt_cycle_cnt)
+                        * i128::from(sps.expected_delta_per_pic_order_cnt_cycle);
+                    for offset in &sps.offset_for_ref_frame[..=frame_num_in_pic_order_cnt_cycle] {
+                        expected_pic_order_cnt += i128::from(*offset);
                     }
                 }
 
                 if pic.nal_ref_idc == 0 {
-                    expected_pic_order_cnt += sps.offset_for_non_ref_pic;
+                    expected_pic_order_cnt += i128::from(sps.offset_for_non_ref_pic);
                 }
 
-                if matches!(pic.field, Field::Frame) {
-                    pic.top_field_order_cnt = expected_pic_order_cnt + pic.delta_pic_order_cnt0;
+                let first_order_cnt = expected_pic_order_cnt + i128::from(pic.delta_pic_order_cnt0);
+                let offset_for_bottom_field = i128::from(sps.offset_for_top_to_bottom_field);
 
-                    pic.bottom_field_order_cnt = pic.top_field_order_cnt
-                        + sps.offset_for_top_to_bottom_field
-                        + pic.delta_pic_order_cnt1;
-                } else if !matches!(pic.field, Field::Bottom) {
-                    pic.top_field_order_cnt = expected_pic_order_cnt + pic.delta_pic_order_cnt0;
-                } else {
-                    pic.bottom_field_order_cnt = expected_pic_order_cnt
-                        + sps.offset_for_top_to_bottom_field
-                        + pic.delta_pic_order_cnt0;
+                match pic.field {
+                    Field::Frame => {
+                        pic.top_field_order_cnt = field_order_cnt(first_order_cnt)?;
+                        pic.bottom_field_order_cnt = field_order_cnt(
+                            first_order_cnt
+                                + offset_for_bottom_field
+                                + i128::from(pic.delta_pic_order_cnt1),
+                        )?;
+                    }
+                    Field::Top => pic.top_field_order_cnt = field_order_cnt(first_order_cnt)?,
+                    Field::Bottom => {
+                        pic.bottom_field_order_cnt =
+                            field_order_cnt(first_order_cnt + offset_for_bottom_field)?;
+                    }
                 }
             }
 
@@ -471,19 +548,23 @@ where
                 if matches!(pic.is_idr, IsIdr::Yes { .. }) {
                     pic.frame_num_offset = 0;
                 } else if self.prev_pic_info.frame_num > pic.frame_num {
-                    pic.frame_num_offset =
-                        self.prev_pic_info.frame_num_offset + sps.max_frame_num();
+                    pic.frame_num_offset = self
+                        .prev_pic_info
+                        .frame_num_offset
+                        .checked_add(sps.max_frame_num())
+                        .ok_or_else(|| anyhow!("FrameNumOffset is out of range"))?;
                 } else {
                     pic.frame_num_offset = self.prev_pic_info.frame_num_offset;
                 }
 
-                let pic_order_cnt = if matches!(pic.is_idr, IsIdr::Yes { .. }) {
+                let abs_frame_num = i64::from(pic.frame_num_offset) + i64::from(pic.frame_num);
+                let pic_order_cnt = field_order_cnt(if matches!(pic.is_idr, IsIdr::Yes { .. }) {
                     0
                 } else if pic.nal_ref_idc == 0 {
-                    2 * (pic.frame_num_offset + pic.frame_num) as i32 - 1
+                    2 * abs_frame_num - 1
                 } else {
-                    2 * (pic.frame_num_offset + pic.frame_num) as i32
-                };
+                    2 * abs_frame_num
+                })?;
 
                 if matches!(pic.field, Field::Frame | Field::Top) {
                     pic.top_field_order_cnt = pic_order_cnt;
@@ -620,8 +701,11 @@ where
             pic_num_lx_no_wrap
         };
 
+        // A frame inferred for a gap in frame_num is never named, unless the picture was lost
+        // (8.2.5.2, NOTE 4).
         let handle = dpb
             .find_short_term_with_pic_num(pic_num_lx)
+            .filter(|handle| !handle.pic.borrow().nonexisting)
             .with_context(|| format!("No ShortTerm reference found with pic_num {}", pic_num_lx))?;
 
         if *ref_idx_lx >= ref_pic_list_x.len() {
@@ -731,19 +815,17 @@ where
         for modification in rplm {
             let idc = modification.modification_of_pic_nums_idc;
 
-            match idc {
-                0 | 1 => {
-                    Self::short_term_pic_list_modification(
-                        cur_pic,
-                        &self.dpb,
-                        &mut ref_pic_list,
-                        num_ref_idx_lx_active_minus1,
-                        hdr.max_pic_num as i32,
-                        modification,
-                        &mut pic_num_lx_pred,
-                        &mut ref_idx_lx,
-                    )?;
-                }
+            let modified = match idc {
+                0 | 1 => Self::short_term_pic_list_modification(
+                    cur_pic,
+                    &self.dpb,
+                    &mut ref_pic_list,
+                    num_ref_idx_lx_active_minus1,
+                    hdr.max_pic_num as i32,
+                    modification,
+                    &mut pic_num_lx_pred,
+                    &mut ref_idx_lx,
+                ),
                 2 => Self::long_term_pic_list_modification(
                     &self.dpb,
                     &mut ref_pic_list,
@@ -751,9 +833,15 @@ where
                     self.max_long_term_frame_idx,
                     modification,
                     &mut ref_idx_lx,
-                )?,
+                ),
                 3 => break,
                 _ => anyhow::bail!("unexpected modification_of_pic_nums_idc {:?}", idc),
+            };
+            match modified {
+                Err(why) if self.is_leading(cur_pic) => {
+                    debug!("Leaving out a reference of a leading picture: {why:#}");
+                }
+                modified => modified?,
             }
         }
 
@@ -821,7 +909,7 @@ where
                     Ok(())
                 }
                 5 => {
-                    self.max_long_term_frame_idx = self.dpb.mmco_op_5(pic);
+                    self.max_long_term_frame_idx = self.dpb.mmco_op_5(pic)?;
                     Ok(())
                 }
                 6 => {
@@ -868,6 +956,21 @@ where
         Ok(())
     }
 
+    /// Whether `pic` is a leading picture of the one decoding started at. Where it refers to a
+    /// picture the DPB does not hold, that one came before the start, and was not lost: D.2.8 has
+    /// a decoder infer it. What a leading picture shows is not right then, and is the client's to
+    /// drop, but the pictures from the start on in output order need nothing of it.
+    fn is_leading(&self, pic: &PictureData) -> bool {
+        self.entry_pic_order_cnt.is_some_and(|entry| pic.pic_order_cnt < entry)
+    }
+
+    /// The picture of a slice of `nal_ref_idc` is not decoded, a slice of it having been refused
+    /// or failed: the rest of its slices are skipped, and what refers to it is lost.
+    fn lose_picture(&mut self, nal_ref_idc: u8) {
+        self.skip_slices = true;
+        self.reference_failed |= nal_ref_idc != 0;
+    }
+
     // Apply the parameters of `sps` to the decoding state.
     fn apply_sps(&mut self, sps: &Sps) {
         self.negotiation_info = NegotiationInfo::from(sps);
@@ -893,7 +996,7 @@ where
         *old_negotiation_info != negotiation_info
     }
 
-    fn renegotiate_if_needed(&mut self, sps: &Rc<Sps>) -> anyhow::Result<()> {
+    fn renegotiate_if_needed(&mut self, sps: &Rc<Sps>) -> Result<(), DecodeError> {
         if Self::negotiation_possible(sps, &self.codec.negotiation_info) {
             // Make sure all the frames we decoded so far are in the ready queue.
             self.drain()?;
@@ -911,7 +1014,7 @@ where
         self.coded_resolution = Resolution::from((sps.width(), sps.height()));
     }
 
-    fn drain(&mut self) -> anyhow::Result<()> {
+    fn drain(&mut self) -> Result<(), DecodeError> {
         // Finish the current picture if there is one pending.
         if let Some(cur_pic) = self.codec.current_pic.take() {
             self.finish_picture(cur_pic)?;
@@ -931,13 +1034,14 @@ where
         }
     }
 
-    fn finish_picture(&mut self, pic: CurrentPicState<B::Picture>) -> anyhow::Result<()> {
+    fn finish_picture(&mut self, pic: CurrentPicState<B::Picture>) -> Result<(), DecodeError> {
         debug!("Finishing picture POC {:?}", pic.pic.pic_order_cnt);
 
         // Submit the picture to the backend.
-        let handle = self.submit_picture(pic.backend_pic)?;
-        let pps = pic.pps;
-        let mut pic = pic.pic;
+        let CurrentPicState { mut pic, pps, backend_pic, .. } = pic;
+        let handle = self.submit_picture(backend_pic).inspect_err(|_| {
+            self.codec.reference_failed |= pic.nal_ref_idc != 0;
+        })?;
 
         if matches!(pic.reference(), Reference::ShortTerm | Reference::LongTerm) {
             self.codec.reference_pic_marking(&mut pic, &pps.sps)?;
@@ -947,6 +1051,9 @@ where
         self.codec.prev_pic_info.fill(&pic);
 
         if pic.has_mmco_5 {
+            // The order counts start over, and nothing after this picture refers to one before it.
+            self.codec.entry_pic_order_cnt = None;
+
             // C.4.5.3 "Bumping process"
             // The bumping process is invoked in the following cases:
             // Clause 3:
@@ -979,10 +1086,10 @@ where
                 // marking is easier. This is inspired by the GStreamer implementation.
                 let (first_field, second_field) = PictureData::split_frame(pic);
 
-                self.codec.dpb.store_picture(first_field, Some(handle.clone()))?;
-                self.codec.dpb.store_picture(second_field, Some(handle))?;
+                self.store_picture(first_field, Some(handle.clone()))?;
+                self.store_picture(second_field, Some(handle))?;
             } else {
-                self.codec.dpb.store_picture(pic.into_rc(), Some(handle))?;
+                self.store_picture(pic.into_rc(), Some(handle))?;
             }
         } else {
             self.add_to_ready_queue(pic, handle);
@@ -991,12 +1098,25 @@ where
         Ok(())
     }
 
+    /// Store `picture` in the DPB. A DPB with no room holds pictures the stream removed from its
+    /// own, in the marking commands of a picture that was lost.
+    fn store_picture(
+        &mut self,
+        picture: RcPictureData,
+        handle: Option<B::Handle>,
+    ) -> Result<(), DecodeError> {
+        self.codec
+            .dpb
+            .store_picture(picture, handle)
+            .map_err(|e| DecodeError::LostReferences(e.into()))
+    }
+
     fn handle_frame_num_gap(
         &mut self,
         sps: &Sps,
         frame_num: u32,
         timestamp: u64,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), DecodeError> {
         if self.codec.dpb.is_empty() {
             return Ok(());
         }
@@ -1004,10 +1124,10 @@ where
         debug!("frame_num gap detected.");
 
         if !sps.gaps_in_frame_num_value_allowed_flag {
-            return Err(anyhow!(
+            return Err(DecodeError::LostReferences(anyhow!(
                 "Invalid frame_num: {}. Assuming unintentional loss of pictures",
                 frame_num
-            ));
+            )));
         }
 
         let mut unused_short_term_frame_num =
@@ -1016,6 +1136,7 @@ where
             let max_frame_num = sps.max_frame_num();
 
             let mut pic = PictureData::new_non_existing(unused_short_term_frame_num, timestamp);
+            pic.pic_order_cnt_type = sps.pic_order_cnt_type;
             self.codec.compute_pic_order_count(&mut pic, sps)?;
 
             self.codec.dpb.update_pic_nums(unused_short_term_frame_num, max_frame_num, &pic);
@@ -1027,11 +1148,14 @@ where
             if self.codec.dpb.interlaced() {
                 let (first_field, second_field) = PictureData::split_frame(pic);
 
-                self.codec.dpb.store_picture(first_field, None)?;
-                self.codec.dpb.store_picture(second_field, None)?;
+                self.store_picture(first_field, None)?;
+                self.store_picture(second_field, None)?;
             } else {
-                self.codec.dpb.store_picture(pic.into_rc(), None)?;
+                self.store_picture(pic.into_rc(), None)?;
             }
+
+            // 7.4.3: PrevRefFrameNum of the pictures after this one, up to a reference picture.
+            self.codec.prev_ref_pic_info.frame_num = unused_short_term_frame_num;
 
             unused_short_term_frame_num += 1;
             unused_short_term_frame_num %= max_frame_num;
@@ -1047,11 +1171,12 @@ where
         sps: &Sps,
         first_field: Option<&RcPictureData>,
         timestamp: u64,
-    ) -> anyhow::Result<PictureData> {
+    ) -> Result<PictureData, DecodeError> {
         let mut pic = PictureData::new_from_slice(slice, sps, timestamp, first_field);
         self.codec.compute_pic_order_count(&mut pic, sps)?;
 
         if matches!(pic.is_idr, IsIdr::Yes { .. }) {
+            self.codec.entry_pic_order_cnt = None;
             // C.4.5.3 "Bumping process"
             // The bumping process is invoked in the following cases:
             // Clause 2:
@@ -1067,6 +1192,8 @@ where
                 // fullness is set to 0.
                 self.codec.dpb.clear();
             }
+        } else if self.codec.dpb.is_empty() {
+            self.codec.entry_pic_order_cnt = Some(pic.pic_order_cnt);
         }
 
         self.codec.dpb.update_pic_nums(
@@ -1101,9 +1228,20 @@ where
             return Err(DecodeError::CheckEvents);
         }
 
+        if slice.nalu.header.idr_pic_flag {
+            self.codec.reference_failed = false;
+        } else if self.codec.reference_failed {
+            return Err(DecodeError::LostReferences(anyhow!(
+                "a reference picture before this one failed to decode"
+            )));
+        }
+
         // Start by securing the backend picture before modifying our state.
-        let first_field =
-            self.codec.find_first_field(&slice.header).context("while looking for first field")?;
+        let first_field = self.codec.find_first_field(&slice.header).map_err(|e| {
+            DecodeError::LostReferences(
+                anyhow::Error::new(e).context("while looking for first field"),
+            )
+        })?;
         let mut backend_pic = if let Some(first_field) = &first_field {
             self.backend.new_field_picture(timestamp, &first_field.1)
         } else {
@@ -1185,7 +1323,7 @@ where
         &mut self,
         cur_pic: &mut CurrentPicState<B::Picture>,
         slice: &Slice,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), DecodeError> {
         self.check_first_mb_in_slice(&mut cur_pic.current_macroblock, slice);
 
         // A slice can technically refer to another PPS.
@@ -1196,11 +1334,30 @@ where
         // Make sure that no negotiation is possible mid-picture. How could it?
         // We'd lose the context with the previous slices on it.
         if Self::negotiation_possible(&cur_pic.pps.sps, &self.codec.negotiation_info) {
-            anyhow::bail!("invalid stream: inter-frame renegotiation requested");
+            return Err(anyhow!("invalid stream: inter-frame renegotiation requested").into());
         }
 
-        let RefPicLists { ref_pic_list0, ref_pic_list1 } =
-            self.codec.create_ref_pic_lists(&cur_pic.pic, &slice.header, &cur_pic.ref_pic_lists)?;
+        let is_leading = self.codec.is_leading(&cur_pic.pic);
+        let holds_gap = self.codec.dpb.entries().iter().any(|entry| entry.pic.borrow().nonexisting);
+
+        // Lists the DPB cannot fill name a picture it does not hold.
+        let RefPicLists { ref_pic_list0, ref_pic_list1 } = self
+            .codec
+            .create_ref_pic_lists(&cur_pic.pic, &slice.header, &cur_pic.ref_pic_lists)
+            .map_err(DecodeError::LostReferences)?;
+
+        // A stream that allows gaps in frame_num does not tell a lost picture from one it left
+        // out. But it never refers to what fills a gap, so where the DPB offers a slice nothing
+        // else, the picture it does refer to was lost.
+        if holds_gap
+            && !is_leading
+            && matches!(slice.header.slice_type, SliceType::P | SliceType::Sp | SliceType::B)
+            && ref_pic_list0.iter().all(|entry| entry.pic.borrow().nonexisting)
+        {
+            return Err(DecodeError::LostReferences(anyhow!(
+                "the pictures a gap in frame_num left out are the only references"
+            )));
+        }
 
         self.backend.decode_slice(
             &mut cur_pic.backend_pic,
@@ -1223,6 +1380,48 @@ where
         }
 
         Ok(handle)
+    }
+
+    /// Decode a slice: start its picture, finishing the one before it, or go on with the current one.
+    fn process_slice(
+        &mut self,
+        timestamp: u64,
+        slice: &Slice,
+        alloc_cb: &mut dyn FnMut() -> Option<
+            <<B as StatelessDecoderBackend>::Handle as DecodedHandle>::Frame,
+        >,
+    ) -> Result<(), DecodeError> {
+        let mut cur_pic = match self.codec.current_pic.take() {
+            // No current picture, start a new one.
+            None => self.begin_picture(timestamp, slice, alloc_cb)?,
+            // We have a current picture but are starting a new field, or first_mb_in_slice
+            // indicates that a new picture is starting: finish the current picture and
+            // start a new one.
+            Some(cur_pic)
+                if (self.codec.dpb.interlaced()
+                    && matches!(cur_pic.pic.field, Field::Frame)
+                    && !cur_pic.pic.is_second_field()
+                    && cur_pic.pic.field != slice.header.field())
+                    || (slice.header.first_mb_in_slice == 0) =>
+            {
+                match self.finish_picture(cur_pic) {
+                    Ok(()) => (),
+                    Err(e @ DecodeError::LostReferences(_)) => return Err(e),
+                    // That picture's fault, not this slice's: it is reported once the
+                    // slice has started its own picture, which the caller would lose
+                    // with it otherwise.
+                    Err(fault) => self.codec.finish_fault = Some(fault),
+                }
+                self.begin_picture(timestamp, slice, alloc_cb)?
+            }
+            // This slice is part of the current picture.
+            Some(cur_pic) => cur_pic,
+        };
+
+        self.handle_slice(&mut cur_pic, slice)?;
+        self.codec.current_pic = Some(cur_pic);
+
+        Ok(())
     }
 
     fn process_nalu(
@@ -1265,33 +1464,33 @@ where
             | NaluType::SliceDpb
             | NaluType::SliceDpc
             | NaluType::SliceIdr => {
-                let slice = self
-                    .codec
-                    .parser
-                    .parse_slice_header(nalu)
-                    .map_err(|err| DecodeError::ParseFrameError(err))?;
-                let mut cur_pic = match self.codec.current_pic.take() {
-                    // No current picture, start a new one.
-                    None => self.begin_picture(timestamp, &slice, alloc_cb)?,
-                    // We have a current picture but are starting a new field, or first_mb_in_slice
-                    // indicates that a new picture is starting: finish the current picture and
-                    // start a new one.
-                    Some(cur_pic)
-                        if (self.codec.dpb.interlaced()
-                            && matches!(cur_pic.pic.field, Field::Frame)
-                            && !cur_pic.pic.is_second_field()
-                            && cur_pic.pic.field != slice.header.field())
-                            || (slice.header.first_mb_in_slice == 0) =>
-                    {
-                        self.finish_picture(cur_pic)?;
-                        self.begin_picture(timestamp, &slice, alloc_cb)?
+                let nal_ref_idc = nalu.header.ref_idc;
+                // `first_mb_in_slice`, first in a slice's header, is 0 where its first bit is set.
+                let continues_picture = nalu.as_ref().get(1).is_some_and(|byte| byte & 0x80 == 0);
+                let slice = self.codec.parser.parse_slice_header(nalu).map_err(|err| {
+                    // The current picture is not whole if the slice was one of its own, not of
+                    // the picture after it, which may be lost already.
+                    if continues_picture && !self.codec.skip_slices {
+                        self.codec.current_pic = None;
                     }
-                    // This slice is part of the current picture.
-                    Some(cur_pic) => cur_pic,
-                };
-
-                self.handle_slice(&mut cur_pic, &slice)?;
-                self.codec.current_pic = Some(cur_pic);
+                    self.codec.lose_picture(nal_ref_idc);
+                    DecodeError::ParseFrameError(err)
+                })?;
+                if slice.header.first_mb_in_slice == 0 {
+                    self.codec.skip_slices = false;
+                } else if self.codec.skip_slices {
+                    debug!("Skipping a slice of a picture that is not decoded");
+                    return Ok(());
+                }
+                self.process_slice(timestamp, &slice, alloc_cb).inspect_err(|e| {
+                    // Short of buffers or events, the slice comes again.
+                    if !matches!(
+                        e,
+                        DecodeError::NotEnoughOutputBuffers(_) | DecodeError::CheckEvents
+                    ) {
+                        self.codec.lose_picture(nal_ref_idc);
+                    }
+                })?;
             }
             other => {
                 debug!("Unsupported NAL unit type {:?}", other,);
@@ -1376,7 +1575,26 @@ where
                 return Err(DecodeError::CheckEvents)
             }
             DecodingState::Decoding => {
-                self.process_nalu(timestamp, nalu, alloc_cb)?;
+                let processed = self.process_nalu(timestamp, nalu, alloc_cb);
+                match (processed, self.codec.finish_fault.take()) {
+                    (processed, None) => processed?,
+                    // The slice comes again, and the fault is reported then.
+                    (
+                        Err(
+                            e @ (DecodeError::NotEnoughOutputBuffers(_) | DecodeError::CheckEvents),
+                        ),
+                        fault,
+                    ) => {
+                        self.codec.finish_fault = fault;
+                        return Err(e);
+                    }
+                    (processed, Some(fault)) => {
+                        if let Err(e) = processed {
+                            debug!("the picture after a failed one fails too: {e:#}");
+                        }
+                        return Err(fault);
+                    }
+                }
             }
         }
 
@@ -1385,17 +1603,29 @@ where
 
     fn flush(&mut self) -> Result<(), DecodeError> {
         self.drain()?;
+        self.codec.reference_failed = false;
+        self.codec.skip_slices = false;
+        self.codec.finish_fault = None;
+        self.codec.prev_ref_pic_info.restart_order_count();
+        self.codec.prev_pic_info.restart_order_count();
+        self.codec.entry_pic_order_cnt = None;
         self.decoding_state = DecodingState::Reset;
 
         Ok(())
     }
 
     fn next_event(&mut self) -> Option<DecoderEvent<B::Handle>> {
-        self.query_next_event(|decoder, sps| {
+        let event = self.query_next_event(|decoder, sps| {
             // Apply the SPS settings to the decoder so we don't enter the AwaitingFormat state
             // on the next decode() call.
             decoder.apply_sps(sps);
-        })
+        });
+        if matches!(event, Some(DecoderEvent::FormatChanged)) {
+            // The unit that changed the format comes again. Where it is a slice, its picture is
+            // the one decoding starts at, IDR picture or not.
+            self.decoding_state = DecodingState::Decoding;
+        }
+        event
     }
 
     fn stream_info(&self) -> Option<&StreamInfo> {

@@ -48,6 +48,11 @@ const MAX_SHORT_TERM_REF_PIC_SETS: usize = 65;
 // 7.4.3.2.1:
 const MAX_LONG_TERM_REF_PIC_SETS: usize = 32;
 
+// A.4.2: MaxDpbSize, the most pictures a DPB of any level holds, and so the most
+// short-term or long-term pictures an RPS can have. 7.4.7.1 and 7.4.8 allow
+// fewer, within sps_max_dec_pic_buffering_minus1.
+const MAX_REF_PIC_SET_PICS: usize = 16;
+
 // From table 7-5.
 const DEFAULT_SCALING_LIST_0: [u8; 16] = [16; 16];
 
@@ -1898,7 +1903,6 @@ impl<'a> Slice<'a> {
             let offset_len_minus1 = self.header.offset_len_minus1;
             let entry_point_offset_minus1 =
                 std::mem::take(&mut self.header.entry_point_offset_minus1);
-            let num_pic_total_curr = self.header.num_pic_total_curr;
             let header_bit_size = self.header.header_bit_size;
             let n_emulation_prevention_bytes = self.header.n_emulation_prevention_bytes;
             let curr_rps_idx = self.header.curr_rps_idx;
@@ -1914,7 +1918,6 @@ impl<'a> Slice<'a> {
             self.header.num_entry_point_offsets = num_entry_point_offsets;
             self.header.offset_len_minus1 = offset_len_minus1;
             self.header.entry_point_offset_minus1 = entry_point_offset_minus1;
-            self.header.num_pic_total_curr = num_pic_total_curr;
             self.header.header_bit_size = header_bit_size;
             self.header.n_emulation_prevention_bytes = n_emulation_prevention_bytes;
             self.header.curr_rps_idx = curr_rps_idx;
@@ -2697,12 +2700,15 @@ impl Parser {
                 // in Table 7-5 and Table 7-6 for i = 0..Min( 63, ( 1 << ( 4 + (
                 // sizeId << 1 ) ) ) − 1 ).
                 if !scaling_list_pred_mode_flag {
-                    let scaling_list_pred_matrix_id_delta: u32 = r.read_ue()?;
+                    let factor = if size_id == 3 { 3 } else { 1 };
+                    // The list predicted from comes before this one: the value is
+                    // at most matrixId, or matrixId / 3 for sizeId 3.
+                    let scaling_list_pred_matrix_id_delta: u32 =
+                        r.read_ue_max(matrix_id as u32 / factor)?;
                     if scaling_list_pred_matrix_id_delta == 0 {
                         Self::fill_default_scaling_list(sl, size_id, matrix_id);
                     } else {
                         // Equation 7-42
-                        let factor = if size_id == 3 { 3 } else { 1 };
                         let ref_matrix_id =
                             matrix_id as u32 - scaling_list_pred_matrix_id_delta * factor;
                         if size_id == 0 {
@@ -2930,6 +2936,14 @@ impl Parser {
         }
 
         st.num_delta_pocs = u32::from(st.num_negative_pics + st.num_positive_pics);
+        // A predicted set may have one more picture than the set it is
+        // predicted from.
+        if st.num_delta_pocs as usize > MAX_REF_PIC_SET_PICS {
+            return Err(format!(
+                "Invalid RPS of {} short-term reference pictures",
+                st.num_delta_pocs
+            ));
+        }
 
         Ok(())
     }
@@ -3286,7 +3300,7 @@ impl Parser {
             };
 
             for j in i..=sps.max_sub_layers_minus1 {
-                sps.max_dec_pic_buffering_minus1[j as usize] = r.read_ue_max(16)?;
+                sps.max_dec_pic_buffering_minus1[j as usize] = r.read_ue_max(15)?;
                 sps.max_num_reorder_pics[j as usize] =
                     r.read_ue_max(sps.max_dec_pic_buffering_minus1[j as usize] as _)?;
                 sps.max_latency_increase_plus1[j as usize] = r.read_ue_max(u32::MAX - 1)?;
@@ -3386,16 +3400,18 @@ impl Parser {
             sps.scc_extension_flag = r.read_bit()?;
             r.skip_bits(4)?; // sps_extension_4bits
 
-            if multilayer_extension_flag {
-                return Err("Multilayer extension not supported.".into());
-            }
-
             if three_d_extension_flag {
                 return Err("3D extension not supported.".into());
             }
 
             if sps.range_extension_flag {
                 Self::parse_sps_range_extension(&mut sps, &mut r)?;
+            }
+
+            // sps_multilayer_extension() (F.7.3.2.2.4) constrains inter-layer
+            // prediction alone.
+            if multilayer_extension_flag {
+                r.skip_bits(1)?; // inter_view_mv_vert_constraint_flag
             }
 
             if sps.scc_extension_flag {
@@ -3738,8 +3754,12 @@ impl Parser {
             pps.scc_extension_flag = r.read_bit()?;
             r.skip_bits(4)?; // pps_extension_4bits
 
-            if multilayer_extension_flag {
-                return Err("Multilayer extension is not supported".into());
+            // pps_multilayer_extension() (F.7.3.2.3.4) states nothing the
+            // decoding of the base layer uses, and is left unread: only a
+            // screen content coding extension, which the multilayer profiles
+            // forbid, would need its length.
+            if multilayer_extension_flag && pps.scc_extension_flag {
+                return Err("Multilayer extension before an SCC extension is not supported".into());
             }
 
             if three_d_extension_flag {
@@ -4037,6 +4057,12 @@ impl Parser {
                     )?;
 
                     let num_lt = hdr.num_long_term_sps + hdr.num_long_term_pics;
+                    if usize::from(num_lt) > MAX_REF_PIC_SET_PICS {
+                        return Err(format!(
+                            "Invalid RPS of {num_lt} long-term reference pictures"
+                        ));
+                    }
+
                     for i in 0..usize::from(num_lt) {
                         // The variables `PocLsbLt[ i ]` and `UsedByCurrPicLt[ i ]` are derived as follows:
                         //
@@ -4085,7 +4111,11 @@ impl Parser {
                         }
                         // Equation 7-52 (simplified)
                         if i != 0 && i != usize::from(hdr.num_long_term_sps) {
-                            hdr.delta_poc_msb_cycle_lt[i] += hdr.delta_poc_msb_cycle_lt[i - 1];
+                            hdr.delta_poc_msb_cycle_lt[i] = hdr.delta_poc_msb_cycle_lt[i]
+                                .checked_add(hdr.delta_poc_msb_cycle_lt[i - 1])
+                                .ok_or_else(|| {
+                                    format!("delta_poc_msb_cycle_lt[{i}] is out of range")
+                                })?;
                         }
                     }
                 }
@@ -4339,6 +4369,10 @@ impl Parser {
 mod nalu_type_tests;
 
 #[cfg(test)]
+#[path = "dpb_size_tests.rs"]
+mod dpb_size_tests;
+
+#[cfg(test)]
 #[path = "level_tests.rs"]
 mod level_tests;
 
@@ -4349,6 +4383,14 @@ mod visible_rectangle_tests;
 #[cfg(test)]
 #[path = "tiles_tests.rs"]
 mod tiles_tests;
+
+#[cfg(test)]
+#[path = "ref_pic_set_tests.rs"]
+mod ref_pic_set_tests;
+
+#[cfg(test)]
+#[path = "scaling_list_tests.rs"]
+mod scaling_list_tests;
 
 #[cfg(test)]
 #[path = "extension_tests.rs"]

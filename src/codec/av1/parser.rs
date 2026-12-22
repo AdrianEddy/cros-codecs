@@ -1751,6 +1751,12 @@ impl Parser {
 
             if found_ref {
                 let rf = &self.ref_info[fh.ref_frame_idx[i] as usize];
+                if rf.ref_upscaled_width == 0 || rf.ref_frame_height == 0 {
+                    return Err(format!(
+                        "Invalid frame size: that of reference slot {}, which holds no frame",
+                        fh.ref_frame_idx[i]
+                    ));
+                }
                 fh.upscaled_width = rf.ref_upscaled_width;
                 fh.frame_width = fh.upscaled_width;
                 fh.frame_height = rf.ref_frame_height;
@@ -1878,6 +1884,19 @@ impl Parser {
                 .ok_or::<String>("obu_length too short".into())?
         };
 
+        assert!(reader.0.position() % 8 == 0);
+        let start_offset: usize = (reader.0.position() / 8).try_into().unwrap();
+        let bytes_used = start_offset
+            .checked_add(obu_size)
+            .filter(|&end| end <= data.len())
+            .ok_or_else(|| {
+                format!(
+                    "Invalid OBU size: {} bytes, {} bytes left",
+                    obu_size,
+                    data.len() - start_offset
+                )
+            })?;
+
         let consumed = reader.consumed(start_pos);
 
         if let StreamFormat::AnnexB(annexb_state) = &mut self.stream_format {
@@ -1888,13 +1907,10 @@ impl Parser {
             annexb_state.frame_unit_consumed += u32::try_from(obu_size).unwrap();
         }
 
-        assert!(reader.0.position() % 8 == 0);
-        let start_offset: usize = (reader.0.position() / 8).try_into().unwrap();
-
         log::debug!(
             "Identified OBU type {:?}, data size: {}, obu_size: {}",
             header.obu_type,
-            start_offset + obu_size,
+            bytes_used,
             obu_size
         );
 
@@ -1913,8 +1929,8 @@ impl Parser {
 
         Ok(ObuAction::Process(Obu {
             header,
-            data: Cow::from(&data[start_offset..start_offset + obu_size]),
-            bytes_used: start_offset + obu_size,
+            data: Cow::from(&data[start_offset..bytes_used]),
+            bytes_used,
         }))
     }
 
@@ -2035,16 +2051,29 @@ impl Parser {
     /// Selects an operating point. Only call this after the Sequence OBU for
     /// which the operating point should apply has been parsed.
     pub fn choose_operating_point(&mut self, operating_point: u32) -> Result<(), String> {
-        if operating_point > self.sequence()?.operating_points_cnt_minus_1 {
+        self.operating_point_idc = Self::operating_point_idc(self.sequence()?, operating_point)?;
+        self.operating_point = operating_point;
+        Ok(())
+    }
+
+    /// The layers `operating_point` of `seq` selects: OperatingPointIdc in the specification.
+    fn operating_point_idc(seq: &SequenceHeaderObu, operating_point: u32) -> Result<u16, String> {
+        if operating_point > seq.operating_points_cnt_minus_1 {
             return Err(format!(
                 "Invalid operating point {} (max {})",
-                operating_point,
-                self.sequence()?.operating_points_cnt_minus_1
+                operating_point, seq.operating_points_cnt_minus_1
             ));
         }
-        self.operating_point = operating_point;
-        self.operating_point_idc = self.sequence()?.operating_points[operating_point as usize].idc;
-        Ok(())
+        let idc = seq.operating_points[operating_point as usize].idc;
+        // Bits 8 to 11 are the spatial layers, and every frame is in one, unless the stream has no
+        // layers at all: 0.
+        if idc != 0 && idc >> 8 == 0 {
+            return Err(format!(
+                "Invalid operating point {operating_point}: operating_point_idc {idc:#05x} selects \
+                 no spatial layer"
+            ));
+        }
+        Ok(idc)
     }
 
     fn parse_temporal_delimiter_obu(&mut self) -> Result<(), String> {
@@ -2214,12 +2243,14 @@ impl Parser {
         s.film_grain_params_present = r.0.read_bit()?;
 
         Self::skip_and_check_trailing_bits(&mut r, obu)?;
-        let rc = Rc::new(s);
-        self.sequence_header = Some(rc.clone());
 
         /* Client is supposed to set the operating point through external means,
          * here we just set 0 as default. */
-        self.choose_operating_point(0)?;
+        self.operating_point_idc = Self::operating_point_idc(&s, 0)?;
+        self.operating_point = 0;
+
+        let rc = Rc::new(s);
+        self.sequence_header = Some(rc.clone());
 
         Ok(rc)
     }
@@ -2947,32 +2978,26 @@ impl Parser {
             return Ok(true);
         }
 
-        let alpha0 = helpers::clip3(-32768, 32767, warp_params[2] - (1 << WARPEDMODEL_PREC_BITS));
-        let beta0 = helpers::clip3(-32768, 32767, warp_params[3]);
-
         let (div_shift, div_factor) = helpers::resolve_divisor(warp_params[2])?;
 
-        let v = i64::from(warp_params[4] << WARPEDMODEL_PREC_BITS);
-        let v = (v * i64::from(div_factor)) as i32;
-        let gamma0 = helpers::clip3(-32678, 32767, helpers::round2signed(v, div_shift)?);
+        // The products below take more than 32 bits.
+        let warp_params = warp_params.map(i64::from);
+        let div_factor = i64::from(div_factor);
+
+        let alpha0 = (warp_params[2] - (1 << WARPEDMODEL_PREC_BITS)).clamp(-32768, 32767);
+        let beta0 = warp_params[3].clamp(-32768, 32767);
+
+        let v = warp_params[4] << WARPEDMODEL_PREC_BITS;
+        let gamma0 = helpers::round2signed(v * div_factor, div_shift).clamp(-32768, 32767);
 
         let w = warp_params[3] * warp_params[4];
+        let delta0 = (warp_params[5]
+            - helpers::round2signed(w * div_factor, div_shift)
+            - (1 << WARPEDMODEL_PREC_BITS))
+            .clamp(-32768, 32767);
 
-        let delta0 = helpers::clip3(
-            -32768,
-            32767,
-            warp_params[5]
-                - helpers::round2signed(w * div_factor, div_shift)?
-                - (1 << WARPEDMODEL_PREC_BITS),
-        );
-
-        let alpha =
-            helpers::round2signed(alpha0, WARP_PARAM_REDUCE_BITS)? << WARP_PARAM_REDUCE_BITS;
-        let beta = helpers::round2signed(beta0, WARP_PARAM_REDUCE_BITS)? << WARP_PARAM_REDUCE_BITS;
-        let gamma =
-            helpers::round2signed(gamma0, WARP_PARAM_REDUCE_BITS)? << WARP_PARAM_REDUCE_BITS;
-        let delta =
-            helpers::round2signed(delta0, WARP_PARAM_REDUCE_BITS)? << WARP_PARAM_REDUCE_BITS;
+        let [alpha, beta, gamma, delta] = [alpha0, beta0, gamma0, delta0]
+            .map(|x| helpers::round2signed(x, WARP_PARAM_REDUCE_BITS) << WARP_PARAM_REDUCE_BITS);
 
         #[allow(clippy::needless_bool)]
         let warp_valid = if 4 * alpha.abs() + 7 * beta.abs() >= (1 << WARPEDMODEL_PREC_BITS)
@@ -3206,15 +3231,17 @@ impl Parser {
         }
 
         fg.num_y_points = r.0.read_bits::<u32>(4)? as u8;
-        fg.point_y_value
-            .iter_mut()
-            .zip(fg.point_y_scaling.iter_mut())
-            .take(fg.num_y_points as usize)
-            .try_for_each(|(point_y_value, point_y_scaling)| {
-                *point_y_value = r.0.read_bits::<u32>(8)? as u8;
-                *point_y_scaling = r.0.read_bits::<u32>(8)? as u8;
-                Ok::<_, String>(())
-            })?;
+        if fg.num_y_points > 14 {
+            return Err(format!("Invalid num_y_points {}", fg.num_y_points));
+        }
+
+        for i in 0..fg.num_y_points as usize {
+            fg.point_y_value[i] = r.0.read_bits::<u32>(8)? as u8;
+            if i > 0 && fg.point_y_value[i - 1] >= fg.point_y_value[i] {
+                return Err(format!("Invalid point_y_value[{}] {}", i, fg.point_y_value[i]));
+            }
+            fg.point_y_scaling[i] = r.0.read_bits::<u32>(8)? as u8;
+        }
 
         if mono_chrome {
             fg.chroma_scaling_from_luma = false;
@@ -3243,6 +3270,10 @@ impl Parser {
             }
 
             fg.num_cr_points = r.0.read_bits::<u32>(4)? as u8;
+            if fg.num_cr_points > 10 {
+                return Err(format!("Invalid num_cr_points {}", fg.num_cr_points));
+            }
+
             for i in 0..fg.num_cr_points as usize {
                 fg.point_cr_value[i] = r.0.read_bits::<u32>(8)? as u8;
                 if i > 0 && fg.point_cr_value[i - 1] >= fg.point_cr_value[i] {
@@ -3502,7 +3533,10 @@ impl Parser {
                     if frame_id_length > 16 {
                         return Err(format!("Invalid frame_id_length {}", frame_id_length));
                     }
-                    (1 << frame_id_length) + self.current_frame_id - self.prev_frame_id
+                    // An id of a sequence with longer ids may be past this one's range: the
+                    // difference then wraps to one that is refused below.
+                    ((1 << frame_id_length) + self.current_frame_id)
+                        .wrapping_sub(self.prev_frame_id)
                 };
 
                 if self.prev_frame_id == self.current_frame_id
@@ -3924,7 +3958,7 @@ impl Parser {
             }
 
             let tile = Tile {
-                tile_offset: u32::try_from(r.0.position()).unwrap() / 8,
+                tile_offset: u32::try_from(r.0.position() / 8).unwrap(),
                 tile_size,
                 tile_row,
                 tile_col,
@@ -3964,6 +3998,14 @@ impl Parser {
             return Err(format!("Expected a FrameOBU, got {:?}", obu.header.obu_type));
         }
 
+        // Its header is a new frame's, never a copy of the one before (6.8.1), whose length says
+        // nothing about where this OBU's tiles start.
+        if self.seen_frame_header {
+            return Err(
+                "Broken stream: a frame OBU before the last tile of the frame before".into()
+            );
+        }
+
         let frame_header_obu = self.parse_frame_header_obu(&obu)?;
         let obu = Obu {
             header: obu.header,
@@ -3990,7 +4032,6 @@ impl Parser {
                 .take()
                 .ok_or::<String>("Broken stream: no previous frame header to copy".into())?)
         } else {
-            self.seen_frame_header = true;
             let header = self.parse_uncompressed_frame_header(obu)?;
             if header.show_existing_frame {
                 self.last_frame_header = None;
@@ -4003,6 +4044,12 @@ impl Parser {
 
             Ok(header)
         }
+    }
+
+    /// Forget the frame being parsed, whose other OBUs will not come: the next frame header is
+    /// parsed as a new frame's, not taken for a copy of that one's.
+    pub fn abandon_frame(&mut self) {
+        self.seen_frame_header = false;
     }
 
     /// Implements 7.20. This function should be called right after decoding a
@@ -4151,6 +4198,22 @@ impl Clone for Parser {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "film_grain_point_order_tests.rs"]
+mod film_grain_point_order_tests;
+
+#[cfg(test)]
+#[path = "film_grain_tests.rs"]
+mod film_grain_tests;
+
+#[cfg(test)]
+#[path = "invalid_stream_tests.rs"]
+mod invalid_stream_tests;
+
+#[cfg(test)]
+#[path = "setup_shear_tests.rs"]
+mod setup_shear_tests;
 
 #[cfg(test)]
 #[path = "tile_group_tests.rs"]

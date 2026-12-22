@@ -615,9 +615,10 @@ pub struct Parser {
 impl Parser {
     fn parse_superframe_hdr(resource: impl AsRef<[u8]>) -> Result<SuperframeHeader, String> {
         let bitstream = resource.as_ref();
+        let last_byte = bitstream.last().ok_or_else(|| String::from("Empty chunk"))?;
 
         // Skip to the end of the chunk.
-        let mut reader = BitReader::new(&bitstream[bitstream.len() - 1..], false);
+        let mut reader = BitReader::new(std::slice::from_ref(last_byte), false);
 
         // Try reading a superframe marker.
         let marker = reader.read_bits::<u32>(3)?;
@@ -643,21 +644,21 @@ impl Parser {
 
         let sz_index = 2 + frames_in_superframe * bytes_per_framesize;
 
-        let data = resource.as_ref();
-        let index_offset = data.len() - sz_index as usize;
-        let first_byte = data[index_offset];
-        let last_byte = *data.last().ok_or_else(|| String::from("superframe header is empty"))?;
-
-        if first_byte != last_byte {
+        let index = bitstream
+            .len()
+            .checked_sub(sz_index as usize)
+            .map(|index_offset| &bitstream[index_offset..])
+            .filter(|index| index[0] == *last_byte);
+        let Some(index) = index else {
             // Also not a superframe, we must pass both tests as per the specification.
             return Ok(SuperframeHeader {
                 frames_in_superframe: 1,
                 frame_sizes: vec![bitstream.len()],
             });
-        }
+        };
 
         let mut frame_sizes = vec![];
-        let mut reader = BitReader::new(&bitstream[index_offset..], false);
+        let mut reader = BitReader::new(index, false);
 
         // Skip the superframe header.
         let _ = reader.read_bits::<u32>(8)?;
@@ -966,7 +967,7 @@ impl Parser {
                     seg.feature_enabled[i][j] = r.read_bit()?;
                     if seg.feature_enabled[i][j] {
                         let bits_to_read = SEGMENTATION_FEATURE_BITS[j];
-                        let mut feature_value = r.read_bits_signed::<i16>(bits_to_read as usize)?;
+                        let mut feature_value = r.read_bits::<i16>(bits_to_read as usize)?;
 
                         if SEGMENTATION_FEATURE_SIGNED[j] {
                             let feature_sign = r.read_bit()?;
@@ -1030,12 +1031,8 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_frame_header(
-        &mut self,
-        resource: impl AsRef<[u8]>,
-        offset: usize,
-    ) -> Result<Header, String> {
-        let data = &resource.as_ref()[offset..];
+    /// Parse the uncompressed header of the frame `data`.
+    fn parse_frame_header(&mut self, data: &[u8]) -> Result<Header, String> {
         let mut r = BitReader::new(data, false);
         let mut hdr = Header::default();
 
@@ -1162,7 +1159,17 @@ impl Parser {
         offset: usize,
         size: usize,
     ) -> Result<Frame<'a>, String> {
-        let header = self.parse_frame_header(bitstream, offset)?;
+        let data = offset.checked_add(size).and_then(|end| bitstream.get(offset..end)).ok_or_else(
+            || {
+                format!(
+                    "Invalid frame: {} bytes at {} in a chunk of {} bytes",
+                    size,
+                    offset,
+                    bitstream.len()
+                )
+            },
+        )?;
+        let header = self.parse_frame_header(data)?;
 
         Ok(Frame { header, bitstream, offset, size })
     }
@@ -1185,6 +1192,14 @@ impl Parser {
         Ok(frames)
     }
 }
+
+#[cfg(test)]
+#[path = "segmentation_feature_tests.rs"]
+mod segmentation_feature_tests;
+
+#[cfg(test)]
+#[path = "superframe_tests.rs"]
+mod superframe_tests;
 
 #[cfg(test)]
 mod tests {

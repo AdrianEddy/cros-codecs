@@ -3,9 +3,23 @@
 // found in the LICENSE file.
 
 #[cfg(test)]
+mod empty_ref_pic_set_tests;
+#[cfg(test)]
 mod forget_stream_tests;
 #[cfg(test)]
+mod format_change_tests;
+#[cfg(test)]
+mod layer_tests;
+#[cfg(test)]
 mod negotiation_tests;
+#[cfg(test)]
+mod pic_order_cnt_tests;
+#[cfg(test)]
+mod ref_pic_list_tests;
+#[cfg(test)]
+mod ref_pic_set_tests;
+#[cfg(test)]
+mod released_picture_tests;
 #[cfg(feature = "vaapi")]
 mod vaapi;
 
@@ -48,6 +62,10 @@ use crate::decoder::StreamInfo;
 use crate::Resolution;
 
 const MAX_DPB_SIZE: usize = 16;
+/// The most references NumPicTotalCurr may count for one picture (A.4.1 e)). Level 8.5 sets no
+/// limit, and is held to that of the others.
+const MAX_NUM_PIC_TOTAL_CURR: u32 = 8;
+
 /// Stateless backend methods specific to H.265.
 pub trait StatelessH265DecoderBackend:
     StatelessDecoderBackend + StatelessDecoderBackendPicture<H265>
@@ -295,17 +313,25 @@ where
             return Ok(ref_pic_lists);
         }
 
+        // 8.3.2 forbids NumPicTotalCurr 0 for a P or B slice. Equations 8-8 and
+        // 8-10 go over these references until the lists are full, so with none
+        // of them neither loop below would end.
         if self.num_poc_st_curr_before == 0
             && self.num_poc_st_curr_after == 0
             && self.num_poc_lt_curr == 0
-            && pps.scc_extension_flag
             && !pps.scc_extension.curr_pic_ref_enabled_flag
         {
-            // Let's try and keep going, if it is a broken stream then maybe it
-            // will sort itself out as we go. In any case, we must not loop
-            // infinitely here.
-            log::error!("Bug or broken stream: out of pictures and can't build ref pic lists.");
-            return Ok(ref_pic_lists);
+            anyhow::bail!("invalid stream: {:?} slice with no current reference picture", hdr.type_);
+        }
+
+        // With at most 15 active entries, this also bounds the temporary lists
+        // below: the current picture, the one entry equations 8-8 and 8-10 may
+        // write past NumRpsCurrTempList0/1, is then at index 15 at most.
+        if hdr.num_pic_total_curr > MAX_NUM_PIC_TOTAL_CURR {
+            anyhow::bail!(
+                "invalid stream: NumPicTotalCurr {} is over {MAX_NUM_PIC_TOTAL_CURR}",
+                hdr.num_pic_total_curr
+            );
         }
 
         let rplm = &hdr.ref_pic_list_modification;
@@ -319,7 +345,6 @@ where
 
         // Equation 8-8
         let mut r_idx = 0;
-        assert!(num_rps_curr_temp_list0 as usize <= MAX_DPB_SIZE);
         while r_idx < num_rps_curr_temp_list0 {
             let mut i = 0;
             while i < self.num_poc_st_curr_before && r_idx < num_rps_curr_temp_list0 {
@@ -372,7 +397,7 @@ where
             && !rplm.ref_pic_list_modification_flag_l0
             && num_rps_curr_temp_list0 > (u32::from(hdr.num_ref_idx_l0_active_minus1) + 1)
         {
-            ref_pic_lists.ref_pic_list0[r_idx as usize] =
+            ref_pic_lists.ref_pic_list0[usize::from(hdr.num_ref_idx_l0_active_minus1)] =
                 Some(RefPicListEntry::CurrentPicture(cur_pic.clone()));
         }
 
@@ -387,7 +412,6 @@ where
 
             // Equation 8-10
             let mut r_idx = 0;
-            assert!(num_rps_curr_temp_list1 as usize <= MAX_DPB_SIZE);
             while r_idx < num_rps_curr_temp_list1 {
                 let mut i = 0;
                 while i < self.num_poc_st_curr_after && r_idx < num_rps_curr_temp_list1 {
@@ -565,6 +589,9 @@ where
 /// This makes it possible to call [`Decode`](StatelessDecoder::decode) repeatedly on some unsplit
 /// Annex B stream and shrinking it by the number of bytes processed after each call, until the
 /// stream ends up being empty.
+///
+/// Only the base layer is decoded: the NAL units of the other layers of a multilayer stream
+/// (MV-HEVC's other views, an alpha layer) are processed by dropping them.
 pub struct H265;
 
 impl StatelessCodec for H265 {
@@ -637,11 +664,20 @@ where
             self.codec.rps.num_poc_lt_curr = 0;
             self.codec.rps.num_poc_lt_foll = 0;
         } else {
+            // Equation 8-5, in a type wider than the 32 bits its results have.
+            let pic_order_cnt_val = i64::from(cur_pic.pic_order_cnt_val);
+            let short_term_poc = |delta_poc: i32| {
+                let poc = pic_order_cnt_val + i64::from(delta_poc);
+                i32::try_from(poc).map_err(|_| {
+                    anyhow!("invalid stream: short-term reference POC {poc} is out of range")
+                })
+            };
+
             let curr_st_rps = Self::st_ref_pic_set(hdr, sps);
             let mut j = 0;
             let mut k = 0;
             for i in 0..usize::from(curr_st_rps.num_negative_pics) {
-                let poc = cur_pic.pic_order_cnt_val + curr_st_rps.delta_poc_s0[i];
+                let poc = short_term_poc(curr_st_rps.delta_poc_s0[i])?;
 
                 if curr_st_rps.used_by_curr_pic_s0[i] {
                     self.codec.rps.poc_st_curr_before[j] = poc;
@@ -656,7 +692,7 @@ where
 
             let mut j = 0;
             for i in 0..usize::from(curr_st_rps.num_positive_pics) {
-                let poc = cur_pic.pic_order_cnt_val + curr_st_rps.delta_poc_s1[i];
+                let poc = short_term_poc(curr_st_rps.delta_poc_s1[i])?;
 
                 if curr_st_rps.used_by_curr_pic_s1[i] {
                     self.codec.rps.poc_st_curr_after[j] = poc;
@@ -673,15 +709,19 @@ where
             let mut j = 0;
             let mut k = 0;
             for i in 0..usize::from(hdr.num_long_term_sps + hdr.num_long_term_pics) {
-                let mut poc_lt = hdr.poc_lsb_lt[i] as i32;
+                // Equation 8-5, in a type wider than the 32 bits its result has.
+                let mut poc_lt = i64::from(hdr.poc_lsb_lt[i]);
                 if hdr.delta_poc_msb_present_flag[i] {
-                    poc_lt += cur_pic.pic_order_cnt_val;
-                    let delta_poc =
-                        hdr.delta_poc_msb_cycle_lt[i] as i32 * self.codec.max_pic_order_cnt_lsb;
+                    let pic_order_cnt_val = i64::from(cur_pic.pic_order_cnt_val);
+                    let max_pic_order_cnt_lsb = i64::from(self.codec.max_pic_order_cnt_lsb);
 
-                    poc_lt -= delta_poc;
-                    poc_lt -= cur_pic.pic_order_cnt_val & (self.codec.max_pic_order_cnt_lsb - 1);
+                    poc_lt += pic_order_cnt_val
+                        - i64::from(hdr.delta_poc_msb_cycle_lt[i]) * max_pic_order_cnt_lsb
+                        - (pic_order_cnt_val & (max_pic_order_cnt_lsb - 1));
                 }
+                let poc_lt = i32::try_from(poc_lt).map_err(|_| {
+                    anyhow!("invalid stream: long-term reference POC {poc_lt} is out of range")
+                })?;
 
                 if hdr.used_by_curr_pic_lt[i] {
                     self.codec.rps.poc_lt_curr[j] = poc_lt;
@@ -903,8 +943,10 @@ where
         }
 
         self.codec.rps.ref_pic_set_lt_curr = Default::default();
+        self.codec.rps.ref_pic_set_lt_foll = Default::default();
         self.codec.rps.ref_pic_set_st_curr_after = Default::default();
         self.codec.rps.ref_pic_set_st_curr_before = Default::default();
+        self.codec.rps.ref_pic_set_st_foll = Default::default();
 
         self.codec.rps.num_poc_lt_curr = Default::default();
         self.codec.rps.num_poc_lt_foll = Default::default();
@@ -943,11 +985,8 @@ where
             && cur_pic.no_rasl_output_flag
             && !self.codec.first_picture_after_eos
         {
-            if cur_pic.no_output_of_prior_pics_flag {
-                self.codec.dpb.clear();
-            } else {
-                self.drain()?;
-            }
+            // Empty by now where the picture has them discarded (`begin_picture`).
+            self.drain()?;
         } else {
             self.codec.dpb.remove_unused();
             let bumped = self.bump_as_needed(BumpingType::BeforeDecoding)?;
@@ -975,13 +1014,6 @@ where
         alloc_cb: &mut dyn FnMut() -> Option<<B::Handle as DecodedHandle>::Frame>,
     ) -> Result<Option<CurrentPicState<B::Handle, B::Picture>>, DecodeError> {
         self.update_current_set_ids(slice.header.pic_parameter_set_id)?;
-        self.renegotiate_if_needed(RenegotiationType::CurrentSps)?;
-        // We renegotiated and must return the NALU and wait.
-        if matches!(self.decoding_state, DecodingState::AwaitingFormat(_)) {
-            return Err(DecodeError::CheckEvents);
-        }
-
-        let mut backend_pic = self.backend.new_picture(timestamp, alloc_cb)?;
 
         let pic = PictureData::new_from_slice(
             slice,
@@ -989,7 +1021,27 @@ where
             self.codec.first_picture_after_eos,
             self.codec.prev_tid_0_pic.as_ref(),
             self.codec.max_pic_order_cnt_lsb,
-        );
+        )
+        .map_err(|err| anyhow!("invalid stream: {err}"))?;
+
+        // C.5.2.2: the pictures waiting for output are discarded. Before renegotiating, which
+        // outputs all that the DPB holds.
+        if pic.no_output_of_prior_pics_flag {
+            self.codec.dpb.clear();
+        }
+
+        self.renegotiate_if_needed(RenegotiationType::CurrentSps)?;
+        // We renegotiated and must return the NALU and wait.
+        if matches!(self.decoding_state, DecodingState::AwaitingFormat(_)) {
+            // Only an IRAP picture with NoRaslOutputFlag equal to 1 activates another SPS
+            // (7.4.2.4.2), so the picture is one even where no end of sequence NAL unit came
+            // before it (a spliced stream): a CRA's RASL pictures are dropped, as the pictures
+            // they reference are gone.
+            self.codec.first_picture_after_eos = true;
+            return Err(DecodeError::CheckEvents);
+        }
+
+        let mut backend_pic = self.backend.new_picture(timestamp, alloc_cb)?;
 
         self.codec.first_picture_after_eos = false;
         self.codec.first_picture_in_bitstream = false;
@@ -1041,6 +1093,7 @@ where
         let pps = self.codec.parser.get_pps(pps_id).context("Invalid PPS")?;
 
         self.codec.cur_sps_id = pps.seq_parameter_set_id;
+        self.codec.max_pic_order_cnt_lsb = 1 << (pps.sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
         Ok(())
     }
 
@@ -1162,12 +1215,10 @@ where
                     .map_err(|err| DecodeError::ParseFrameError(err))?;
             }
             NaluType::SpsNut => {
-                let sps = self
-                    .codec
+                self.codec
                     .parser
                     .parse_sps(&nalu)
                     .map_err(|err| DecodeError::ParseFrameError(err))?;
-                self.codec.max_pic_order_cnt_lsb = 1 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
 
                 let pending_pps = std::mem::take(&mut self.codec.pending_pps);
 
@@ -1281,6 +1332,14 @@ where
     ) -> Result<usize, DecodeError> {
         let mut cursor = Cursor::new(bitstream);
         let nalu = Nalu::next(&mut cursor).map_err(|err| DecodeError::ParseFrameError(err))?;
+        let nalu_len = nalu.offset + nalu.size;
+
+        // Only the base layer is decoded: 7.4.2.2 has a decoder of the Annex A
+        // profiles discard the NAL units of every other layer. Their parameter
+        // sets share the base layer's identifiers.
+        if nalu.header.nuh_layer_id != 0 {
+            return Ok(nalu_len);
+        }
 
         if nalu.header.type_ == NaluType::SpsNut {
             let sps = self
@@ -1301,14 +1360,12 @@ where
 
             while let Ok(nalu) = Nalu::next(&mut cursor) {
                 // In the Reset state we can resume decoding from any key frame.
-                if nalu.header.type_.is_idr() {
+                if nalu.header.nuh_layer_id == 0 && nalu.header.type_.is_idr() {
                     self.decoding_state = DecodingState::Decoding;
                     break;
                 }
             }
         }
-
-        let nalu_len = nalu.offset + nalu.size;
 
         match &mut self.decoding_state {
             // Process parameter sets, but skip input until we get information
@@ -1351,12 +1408,18 @@ where
     }
 
     fn next_event(&mut self) -> Option<DecoderEvent<B::Handle>> {
-        self.query_next_event(|decoder, sps| {
+        let event = self.query_next_event(|decoder, sps| {
             // Apply the SPS settings to the decoder so we don't enter the AwaitingFormat state
             // on the next decode() call.
             // TODO: unwrap this for now, but ideally change this closure to return Result
             decoder.apply_sps(sps).unwrap();
-        })
+        });
+        if matches!(event, Some(DecoderEvent::FormatChanged)) {
+            // The unit that changed the format comes again. Where it is a slice, its picture is
+            // the one decoding starts at, IDR picture or not.
+            self.decoding_state = DecodingState::Decoding;
+        }
+        event
     }
 
     fn stream_info(&self) -> Option<&StreamInfo> {

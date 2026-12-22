@@ -116,6 +116,16 @@ pub enum DecodeError {
     CheckEvents,
     #[error("error while parsing frame: {0}")]
     ParseFrameError(String),
+    /// The picture refers to pictures the decoder does not hold, or holds more of them than the
+    /// stream does: one before it never arrived, was refused, or failed to decode. What follows
+    /// would decode against the wrong references, so the decoder decodes none of it. It decodes
+    /// right again from the next key frame on, once the client has flushed the decoder and given
+    /// it the stream's parameter sets, as a seek to that key frame does. An H.264 key frame that is
+    /// no IDR picture may have leading pictures, decoded after it and output before it, that refer
+    /// to pictures from before it: those are no loss, but are not decoded right either, and are the
+    /// client's to drop, after a seek too.
+    #[error("reference pictures were lost: {0:#}")]
+    LostReferences(anyhow::Error),
     #[error(transparent)]
     DecoderError(#[from] anyhow::Error),
     #[error(transparent)]
@@ -531,6 +541,15 @@ mod failed_submit_flush_tests;
 
 #[cfg(test)]
 mod host_backend;
+
+#[cfg(test)]
+mod lost_reference_tests;
+
+#[cfg(test)]
+mod refused_unit_tests;
+
+#[cfg(test)]
+mod restart_format_tests;
 
 #[cfg(test)]
 mod show_existing_frame_tests;

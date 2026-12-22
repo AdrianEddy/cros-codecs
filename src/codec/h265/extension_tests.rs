@@ -8,7 +8,10 @@
 //! PPS's SAO offset scales are bounded by each component's bit depth, where an
 //! 8-bit stream's bound underflowed. An SPS palette of size 0 states no
 //! predictor initializers, where their bound underflowed, and a PPS keeps
-//! predictor initializers wider than 8 bits, which it refused.
+//! predictor initializers wider than 8 bits, which it refused. A multilayer
+//! extension (F.7.3.2.2.4, F.7.3.2.3.4), which the base layer of an MV-HEVC
+//! stream may carry, states nothing its decoding uses and is stepped over,
+//! where the parameter set was refused.
 
 use std::io::Cursor;
 
@@ -53,11 +56,12 @@ fn unit(nalu_type: NaluType, elements: &[E]) -> Vec<u8> {
     unit
 }
 
-/// The extensions of a test parameter set: the syntax of its range extension
-/// and of its screen content coding extension, `None` for one it lacks.
+/// The extensions of a test parameter set: the syntax of its range, multilayer
+/// and screen content coding extensions, `None` for one it lacks.
 #[derive(Default)]
 struct Extensions<'a> {
     range: Option<&'a [E]>,
+    multilayer: Option<&'a [E]>,
     scc: Option<&'a [E]>,
 }
 
@@ -67,14 +71,15 @@ fn extension_syntax(extensions: Option<&Extensions>) -> Vec<E> {
         return vec![E::U(1, 0)];
     };
     let mut syntax = vec![
-        E::U(1, 1),                                 // *_extension_present_flag
-        E::U(1, extensions.range.is_some().into()), // *_range_extension_flag
-        E::U(1, 0),                                 // *_multilayer_extension_flag
-        E::U(1, 0),                                 // *_3d_extension_flag
-        E::U(1, extensions.scc.is_some().into()),   // *_scc_extension_flag
-        E::U(4, 0),                                 // *_extension_4bits
+        E::U(1, 1),                                      // *_extension_present_flag
+        E::U(1, extensions.range.is_some().into()),      // *_range_extension_flag
+        E::U(1, extensions.multilayer.is_some().into()), // *_multilayer_extension_flag
+        E::U(1, 0),                                      // *_3d_extension_flag
+        E::U(1, extensions.scc.is_some().into()),        // *_scc_extension_flag
+        E::U(4, 0),                                      // *_extension_4bits
     ];
     syntax.extend_from_slice(extensions.range.unwrap_or_default());
+    syntax.extend_from_slice(extensions.multilayer.unwrap_or_default());
     syntax.extend_from_slice(extensions.scc.unwrap_or_default());
     syntax
 }
@@ -272,6 +277,68 @@ fn the_pps_range_extension_follows_the_extension_flags() {
     let mut written = Vec::new();
     Synthesizer::<'_, Pps, _>::synthesize(&pps, &mut written, true).expect("the PPS is written");
     assert_eq!(written, unit);
+}
+
+/// An SPS multilayer extension is one flag, between the range extension and the
+/// screen content coding extension, both of which are read as without it.
+#[test]
+fn the_sps_multilayer_extension_is_stepped_over() {
+    let range = [E::U(9, 0b1_0000_0001)]; // the first and last of its nine flags
+    let scc = sps_palette_syntax(31, 17, None);
+    let sps = |multilayer: Option<&[E]>| {
+        let extensions = Extensions { range: Some(&range), multilayer, scc: Some(&scc) };
+        parse_sps(&sps_unit((0, 0), Some(&extensions))).expect("the SPS parses")
+    };
+    let without = sps(None);
+    assert!(without.range_extension.cabac_bypass_alignment_enabled_flag);
+    assert_eq!(without.scc_extension.palette_max_size, 31);
+    for inter_view_mv_vert_constraint_flag in [0, 1] {
+        assert_eq!(sps(Some(&[E::U(1, inter_view_mv_vert_constraint_flag)])), without);
+    }
+}
+
+/// A PPS multilayer extension leaves the PPS as without it, its range extension
+/// read before it. Its length isn't known without its colour mapping table's,
+/// so a PPS with a screen content coding extension after it, which no
+/// multilayer profile allows, is refused.
+#[test]
+fn the_pps_multilayer_extension_is_stepped_over() {
+    let range = [
+        E::U(1, 1), // cross_component_prediction_enabled_flag
+        E::U(1, 0), // chroma_qp_offset_list_enabled_flag
+        E::Ue(0),   // log2_sao_offset_scale_luma
+        E::Ue(0),   // log2_sao_offset_scale_chroma
+    ];
+    let multilayer = [
+        E::U(1, 1), // poc_reset_info_present_flag
+        E::U(1, 0), // pps_infer_scaling_list_flag
+        E::Ue(1),   // num_ref_loc_offsets
+        E::U(6, 1), // ref_loc_offset_layer_id[ 0 ]
+        E::U(1, 1), // scaled_ref_layer_offset_present_flag[ 0 ]
+        E::Se(-8),  // scaled_ref_layer_left_offset[ 1 ]
+        E::Se(8),   // scaled_ref_layer_top_offset[ 1 ]
+        E::Se(-8),  // scaled_ref_layer_right_offset[ 1 ]
+        E::Se(8),   // scaled_ref_layer_bottom_offset[ 1 ]
+        E::U(1, 0), // ref_region_offset_present_flag[ 0 ]
+        E::U(1, 0), // resample_phase_set_present_flag[ 0 ]
+        E::U(1, 0), // colour_mapping_enabled_flag
+    ];
+    let scc = [
+        E::U(1, 0), // pps_curr_pic_ref_enabled_flag
+        E::U(1, 0), // residual_adaptive_colour_transform_enabled_flag
+        E::U(1, 0), // pps_palette_predictor_initializers_present_flag
+    ];
+    let sps_unit = sps_unit((0, 0), None);
+    let pps = |multilayer, scc| {
+        let extensions = Extensions { range: Some(&range), multilayer, scc };
+        parse_pps(&sps_unit, &pps_unit(Some(&extensions)))
+    };
+    let without = pps(None, None).expect("the PPS without it");
+    assert!(without.range_extension.cross_component_prediction_enabled_flag);
+    assert_eq!(pps(Some(&multilayer), None), Ok(without));
+
+    assert!(pps(None, Some(&scc)).is_ok());
+    assert!(pps(Some(&multilayer), Some(&scc)).is_err());
 }
 
 /// log2_sao_offset_scale_luma and log2_sao_offset_scale_chroma are at most

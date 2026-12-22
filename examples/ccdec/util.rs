@@ -61,8 +61,8 @@ pub struct Args {
     #[argh(option, default = "FrameMemoryType::Managed")]
     pub frame_memory: FrameMemoryType,
 
-    /// path to the GBM device to use if frame-memory=prime
-    #[allow(dead_code)]
+    /// path to the GBM device to allocate the frames on. Default: the VA-API device, or
+    /// /dev/dri/renderD128 without one
     #[argh(option)]
     pub gbm_device: Option<PathBuf>,
 

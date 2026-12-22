@@ -354,9 +354,12 @@ impl PictureData {
             bottom_field_order_cnt: self.bottom_field_order_cnt,
             frame_num: self.frame_num,
             reference: self.reference,
+            long_term_frame_idx: self.long_term_frame_idx,
             nonexisting: self.nonexisting,
             pic_order_cnt: second_pic_order_cnt,
             field: self.field.opposite(),
+            // The rest is derived anew for each picture that may refer to this
+            // one (`Dpb::update_pic_nums`), or not read once it is in the DPB.
             ..Default::default()
         };
 
@@ -413,3 +416,7 @@ impl std::fmt::Debug for PictureData {
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "split_frame_tests.rs"]
+mod split_frame_tests;
