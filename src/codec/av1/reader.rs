@@ -120,6 +120,7 @@ impl<'a> Reader<'a> {
         #[allow(clippy::comparison_chain)]
         if annexb_state.temporal_unit_consumed == annexb_state.temporal_unit_size {
             annexb_state.temporal_unit_size = 0;
+            annexb_state.temporal_unit_consumed = 0;
         } else if annexb_state.temporal_unit_consumed > annexb_state.temporal_unit_size {
             return Err(format!(
                 "temporal_unit_size is {} but we consumed {} bytes",
@@ -139,6 +140,7 @@ impl<'a> Reader<'a> {
         #[allow(clippy::comparison_chain)]
         if annexb_state.frame_unit_consumed == annexb_state.frame_unit_size {
             annexb_state.frame_unit_size = 0;
+            annexb_state.frame_unit_consumed = 0;
         } else if annexb_state.frame_unit_consumed > annexb_state.frame_unit_size {
             return Err(format!(
                 "frame_unit_size is {} but we consumed {} bytes",
@@ -148,10 +150,10 @@ impl<'a> Reader<'a> {
 
         if annexb_state.frame_unit_size == 0 {
             annexb_state.frame_unit_size = self.read_leb128()?;
+            annexb_state.temporal_unit_consumed += self.consumed(start_pos);
             if annexb_state.frame_unit_size == 0 {
                 return Ok(None);
             }
-            annexb_state.temporal_unit_consumed += self.consumed(start_pos);
         }
 
         let start_pos = self.consumed(0);
@@ -195,7 +197,7 @@ impl<'a> Reader<'a> {
             if num_syms <= mk + 3 * a {
                 let num_bits = num_syms - mk;
                 let subexp_final_bits = self.read_ns(num_bits as usize)?;
-                return Ok(subexp_final_bits);
+                return Ok(subexp_final_bits + mk as u32);
             } else {
                 let subexp_more_bits = self.0.read_bit()?;
                 if subexp_more_bits {

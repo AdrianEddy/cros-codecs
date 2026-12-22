@@ -163,6 +163,8 @@ impl PendingPicture {
 #[derive(Default)]
 pub(super) struct HostBackend {
     stream_info: Option<StreamInfo>,
+    /// The size of every sequence published ([`Self::negotiate`]), in order.
+    negotiated: Vec<Resolution>,
     decoded: Cell<usize>,
     /// Whether the next submit fails ([`Self::fail_next_submit`]).
     fail_next_submit: Cell<bool>,
@@ -173,6 +175,7 @@ impl HostBackend {
     /// `min_num_frames` of them.
     pub(super) fn negotiate(&mut self, width: u32, height: u32, min_num_frames: usize) {
         let resolution = Resolution { width, height };
+        self.negotiated.push(resolution);
         self.stream_info = Some(StreamInfo {
             format: DecodedFormat::NV12,
             coded_resolution: resolution,
@@ -215,6 +218,12 @@ impl HostBackend {
     /// Fail the next submit, once.
     pub(super) fn fail_next_submit(&self) {
         self.fail_next_submit.set(true);
+    }
+
+    /// The size of every sequence the backend was told of, in order. A hardware backend creates a
+    /// decode context for each, which knows none of the pictures decoded in the one before it.
+    pub(super) fn negotiated(&self) -> &[Resolution] {
+        &self.negotiated
     }
 
     /// How many pictures the backend decoded: its submits that went through.

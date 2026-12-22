@@ -57,7 +57,7 @@ impl fmt::Display for ReadBitsError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             ReadBitsError::TooManyBitsRequested(bits) => {
-                write!(f, "more than 31 ({}) bits were requested", bits)
+                write!(f, "more than 32 ({}) bits were requested", bits)
             }
             ReadBitsError::GetByte(_) => write!(f, "failed to advance the current byte"),
             ReadBitsError::ConversionFailed => {
@@ -96,28 +96,27 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    /// Read up to 31 bits from the stream. 31 bits should be overkill for
-    /// compressed header parsing.
+    /// Read up to 32 bits from the stream.
     pub fn read_bits<U: TryFrom<u32>>(&mut self, num_bits: usize) -> Result<U, String> {
-        if num_bits > 31 {
+        if num_bits > 32 {
             return Err(ReadBitsError::TooManyBitsRequested(num_bits).to_string());
         }
 
         let mut bits_left = num_bits;
-        let mut out = 0u32;
+        let mut out = 0u64;
 
         while self.num_remaining_bits_in_curr_byte < bits_left {
-            out |= (self.curr_byte as u32) << (bits_left - self.num_remaining_bits_in_curr_byte);
+            out |= (self.curr_byte as u64) << (bits_left - self.num_remaining_bits_in_curr_byte);
             bits_left -= self.num_remaining_bits_in_curr_byte;
             self.move_to_next_byte().map_err(|err| err.to_string())?;
         }
 
-        out |= (self.curr_byte >> (self.num_remaining_bits_in_curr_byte - bits_left)) as u32;
+        out |= (self.curr_byte >> (self.num_remaining_bits_in_curr_byte - bits_left)) as u64;
         out &= (1 << num_bits) - 1;
         self.num_remaining_bits_in_curr_byte -= bits_left;
         self.position += num_bits as u64;
 
-        U::try_from(out).map_err(|_| ReadBitsError::ConversionFailed.to_string())
+        U::try_from(out as u32).map_err(|_| ReadBitsError::ConversionFailed.to_string())
     }
 
     /// Reads an unsigned integer from the stream and checks if the stream is byte aligned.
@@ -544,6 +543,10 @@ impl<W: Write> Drop for BitWriter<W> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "read_bits_tests.rs"]
+mod read_bits_tests;
 
 #[cfg(test)]
 #[path = "read_se_tests.rs"]

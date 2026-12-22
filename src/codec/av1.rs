@@ -6,4 +6,6 @@ mod helpers;
 pub mod parser;
 pub mod reader;
 pub mod synthesizer;
+#[cfg(test)]
+pub(crate) mod test_streams;
 pub mod writer;

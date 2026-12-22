@@ -104,9 +104,16 @@ impl VaStreamInfo for &StreamInfo {
         ))
     }
 
+    /// Of the sequence's largest frame. Each picture has its own frame's ([`visible_rect`]).
     fn visible_rect(&self) -> Rect {
-        Rect::from(((0, 0), (self.render_width, self.render_height)))
+        Rect::from(self.coded_size())
     }
+}
+
+/// The visible rectangle of the picture `hdr` states: the frame, after superres. The render size
+/// is a hint for its display (6.8.6), and may be larger than the surface.
+fn visible_rect(hdr: &FrameHeaderObu) -> Rect {
+    Rect::from(Resolution { width: hdr.upscaled_width, height: hdr.frame_height })
 }
 
 impl From<&FrameHeaderObu> for libva::AV1FilmGrain {
@@ -509,21 +516,23 @@ impl<V: VideoFrame> StatelessAV1DecoderBackend for VaapiBackend<V> {
         // The reconstruct (grain-free) frame is always allocated; it is the
         // decode render target and the DPB reference.
         let reconstruct = alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?;
-        if hdr.film_grain_params.apply_grain {
+        let mut picture = if hdr.film_grain_params.apply_grain {
             // Film grain is applied outside the coding loop, so the display
             // output must differ from the grain-free reconstruct kept as a
             // reference. Allocate a second surface from the same caller pool for
             // the grain-applied display output (`current_display_picture`).
             let display = alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?;
-            Ok(VaapiPicture::new_with_display(
+            VaapiPicture::new_with_display(
                 timestamp,
                 Rc::clone(self.context()?),
                 reconstruct,
                 display,
-            )?)
+            )?
         } else {
-            Ok(VaapiPicture::new(timestamp, Rc::clone(self.context()?), reconstruct)?)
-        }
+            VaapiPicture::new(timestamp, Rc::clone(self.context()?), reconstruct)?
+        };
+        picture.set_visible_rect(visible_rect(hdr));
+        Ok(picture)
     }
 
     fn begin_picture(
@@ -591,3 +600,6 @@ impl<V: VideoFrame> StatelessDecoder<Av1, VaapiBackend<V>> {
         Self::new(VaapiBackend::new(display, true), blocking_mode)
     }
 }
+
+#[cfg(test)]
+mod frame_size_tests;

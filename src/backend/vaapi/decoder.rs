@@ -259,6 +259,7 @@ impl<V: VideoFrame> VaapiDecodedPicture<V> {
             picture: self.state.new_from_same_surface(timestamp),
             backing_frame: self.backing_frame.clone(),
             display: None,
+            visible: None,
         }
     }
 
@@ -272,7 +273,8 @@ impl<V: VideoFrame> VaapiDecodedPicture<V> {
 pub(crate) struct NegotiatedSequence {
     pub(crate) stream_info: StreamInfo,
     /// The visible rectangle in the coded size: its size is `stream_info`'s
-    /// `display_resolution`, and every picture of the sequence carries it.
+    /// `display_resolution`, and every picture of the sequence that has none of its own
+    /// ([`VaapiPicture::set_visible_rect`]) carries it.
     pub(crate) visible: Rect,
     pub(crate) context: Rc<Context>,
 }
@@ -423,7 +425,10 @@ impl<V: VideoFrame> VaapiBackend<V> {
         Self: StatelessDecoderBackendPicture<Codec>,
         for<'a> &'a Codec::FormatInfo: VaStreamInfo,
     {
-        let visible = self.negotiated()?.visible;
+        let visible = match picture.visible {
+            Some(visible) => visible,
+            None => self.negotiated()?.visible,
+        };
         let picture = VaapiDecodedPicture::new(picture, visible)?;
         // The unit that decoded the picture shows it, unless the picture is hidden
         // and a later unit shows it (`duplicate_handle`).
@@ -439,6 +444,9 @@ pub struct VaapiPicture<V: VideoFrame> {
     /// The grain-applied display target for AV1 film grain; `None` when
     /// output == reconstruct. Threaded onto the [`VaapiDecodedPicture`] at submit.
     display: Option<VaapiDisplayTarget<V>>,
+    /// The visible rectangle of a picture that states its own
+    /// ([`Self::set_visible_rect`]); `None` when it is the sequence's.
+    visible: Option<Rect>,
 }
 
 impl<V: VideoFrame> VaapiPicture<V> {
@@ -453,6 +461,7 @@ impl<V: VideoFrame> VaapiPicture<V> {
             backing_frame: Arc::new(backing_frame),
             picture: Picture::new(timestamp, context, surface),
             display: None,
+            visible: None,
         })
     }
 
@@ -477,7 +486,13 @@ impl<V: VideoFrame> VaapiPicture<V> {
                 frame: Arc::new(display_frame),
                 surface: display_surface,
             }),
+            visible: None,
         })
+    }
+
+    /// Give the picture a visible rectangle of its own, where its codec states one per frame.
+    pub(crate) fn set_visible_rect(&mut self, visible: Rect) {
+        self.visible = Some(visible);
     }
 
     pub fn surface(&self) -> &Surface<V::MemDescriptor> {

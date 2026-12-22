@@ -694,11 +694,25 @@ pub struct SequenceHeaderObu {
     pub num_planes: u32,
 }
 
+impl SequenceHeaderObu {
+    /// Whether `other` is this header again, which starts no new coded video sequence: within one,
+    /// the headers differ in operating_parameters_info() alone (section 7.5), and in the layer
+    /// their OBUs are said to be in.
+    pub fn is_repeated_by(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        other.obu_header = self.obu_header.clone();
+        for (other, own) in other.operating_points.iter_mut().zip(&self.operating_points) {
+            other.decoder_buffer_delay = own.decoder_buffer_delay;
+            other.encoder_buffer_delay = own.encoder_buffer_delay;
+            other.low_delay_mode_flag = own.low_delay_mode_flag;
+        }
+        *self == other
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamInfo {
     pub seq_header: Rc<SequenceHeaderObu>,
-    pub render_width: u32,
-    pub render_height: u32,
 }
 
 /// A TemporalDelimiterOBU
@@ -945,7 +959,7 @@ pub struct FrameHeaderObu {
     /// point opNum. buffer_removal_time is signaled as a fixed length unsigned
     /// integer with a length in bits given by
     /// buffer_removal_time_length_minus_1 + 1.
-    pub buffer_removal_time: Vec<u32>,
+    pub buffer_removal_time: [u32; MAX_NUM_OPERATING_POINTS],
     /// Contains a bitmask that specifies which reference frame slots will be
     /// updated with the current frame after it is decoded.
     pub refresh_frame_flags: u32,
@@ -1409,7 +1423,6 @@ struct ReferenceFrameInfo {
     film_grain_params: FilmGrainParams,
     /// The saved tile info parameters.
     tile_info: TileInfo,
-    display_frame_id: u32,
     showable_frame: bool,
 }
 
@@ -1427,6 +1440,16 @@ enum StreamFormat {
     AnnexB(AnnexBState),
 }
 
+/// Where a [`Parser`] is in the stream, to read an OBU again from ([`Parser::rewind`]).
+#[derive(Clone, Debug)]
+pub struct ParserPosition {
+    stream_format: StreamFormat,
+    should_probe_for_annexb: bool,
+    seen_frame_header: bool,
+    tile_num: u32,
+    current_frame_id: Option<u32>,
+}
+
 #[derive(Debug)]
 pub struct Parser {
     stream_format: StreamFormat,
@@ -1435,14 +1458,14 @@ pub struct Parser {
     seen_frame_header: bool,
     operating_point_idc: u16,
     should_probe_for_annexb: bool,
-    is_first_frame: bool,
     ref_info: [ReferenceFrameInfo; NUM_REF_FRAMES],
 
     /* CamelCase variables */
     mi_cols: u32,
     mi_rows: u32,
-    prev_frame_id: u32,
-    current_frame_id: u32,
+    /// The id of the last frame, `None` before the first, which is compared
+    /// with none.
+    current_frame_id: Option<u32>,
     mi_col_starts: [u32; MAX_TILE_COLS + 1],
     mi_row_starts: [u32; MAX_TILE_ROWS + 1],
     tile_cols_log2: u32,
@@ -1454,8 +1477,7 @@ pub struct Parser {
     /// tile of the frame's next tile group.
     tile_num: u32,
 
-    /// We keep this to implement frame_header_copy() in the specification, and to fill in
-    /// StreamInfo render_width and render_height.
+    /// We keep this to implement frame_header_copy() in the specification.
     pub last_frame_header: Option<FrameHeaderObu>,
     /// The last SequenceHeaderObu parsed.
     pub sequence_header: Option<Rc<SequenceHeaderObu>>,
@@ -1720,9 +1742,24 @@ impl Parser {
             fh.frame_height = seq.max_frame_height_minus_1 as u32 + 1;
         }
 
+        Self::check_frame_size(fh, seq)?;
         Self::parse_superres_params(fh, r, seq)?;
         self.compute_image_size(fh);
 
+        Ok(())
+    }
+
+    /// The frame, of `frame_width` before superres, is at most as large as its sequence says
+    /// (6.8.4): a decoder makes its surfaces for that size.
+    fn check_frame_size(fh: &FrameHeaderObu, seq: &SequenceHeaderObu) -> Result<(), String> {
+        let max_width = u32::from(seq.max_frame_width_minus_1) + 1;
+        let max_height = u32::from(seq.max_frame_height_minus_1) + 1;
+        if fh.frame_width > max_width || fh.frame_height > max_height {
+            return Err(format!(
+                "Invalid frame size {}x{} in a sequence of at most {max_width}x{max_height}",
+                fh.frame_width, fh.frame_height
+            ));
+        }
         Ok(())
     }
 
@@ -1770,6 +1807,7 @@ impl Parser {
             self.parse_frame_size(fh, r)?;
             Self::parse_render_size(fh, r)?;
         } else {
+            Self::check_frame_size(fh, seq)?;
             Self::parse_superres_params(fh, r, seq)?;
             self.compute_image_size(fh);
         }
@@ -1806,14 +1844,8 @@ impl Parser {
             spatial_id: Default::default(),
         };
 
-        let obu_reserved_1bit = r.0.read_bit()?;
-        // `obu_reserved_1bit` must be zero. Reject a malformed or
-        // hostile OBU header with an error instead of panicking, so callers
-        // parsing untrusted data (e.g. an MP4 `av1C` configOBUs blob) get a clean
-        // `Err` rather than an abort.
-        if obu_reserved_1bit {
-            return Err("obu_reserved_1bit must be zero".into());
-        }
+        // Section 6.2.2: a decoder ignores the value of obu_reserved_1bit.
+        let _ = r.0.read_bit()?;
 
         if header.extension_flag {
             header.temporal_id = r.0.read_bits::<u32>(3)?;
@@ -1923,7 +1955,7 @@ impl Parser {
             let in_spatial_layer = ((self.operating_point_idc >> (header.spatial_id + 8)) & 1) != 0;
             if !in_temporal_layer || !in_spatial_layer {
                 log::debug!("Dropping obu as per drop_obu() in the specification",);
-                return Ok(ObuAction::Drop(reader.consumed(0)));
+                return Ok(ObuAction::Drop(u32::try_from(bytes_used).unwrap()));
             }
         }
 
@@ -1963,10 +1995,13 @@ impl Parser {
 
         cc.color_description_present_flag = r.0.read_bit()?;
         if cc.color_description_present_flag {
-            cc.color_primaries = ColorPrimaries::try_from(r.0.read_bits::<u32>(8)?)?;
+            // Codes H.273 has not assigned are no error: they specify nothing known here.
+            cc.color_primaries =
+                ColorPrimaries::try_from(r.0.read_bits::<u32>(8)?).unwrap_or_default();
             cc.transfer_characteristics =
-                TransferCharacteristics::try_from(r.0.read_bits::<u32>(8)?)?;
-            cc.matrix_coefficients = MatrixCoefficients::try_from(r.0.read_bits::<u32>(8)?)?;
+                TransferCharacteristics::try_from(r.0.read_bits::<u32>(8)?).unwrap_or_default();
+            cc.matrix_coefficients =
+                MatrixCoefficients::try_from(r.0.read_bits::<u32>(8)?).unwrap_or_default();
         } else {
             cc.color_primaries = ColorPrimaries::Unspecified;
             cc.transfer_characteristics = TransferCharacteristics::Unspecified;
@@ -2277,6 +2312,7 @@ impl Parser {
         /* Save into the frame header */
         if fh.frame_type == FrameType::KeyFrame {
             fh.current_frame_id = rf.ref_frame_id;
+            fh.order_hint = rf.ref_order_hint;
             /* We don't keep track of sequence information at the frame level */
             fh.mi_cols = rf.ref_mi_cols;
             fh.mi_rows = rf.ref_mi_rows;
@@ -3072,9 +3108,9 @@ impl Parser {
         if fh.primary_ref_frame == PRIMARY_REF_NONE {
             // setup_past_independence()
             #[allow(clippy::needless_range_loop)]
-            for ref_frame in ReferenceFrameType::Last as usize..ReferenceFrameType::AltRef as usize
+            for ref_frame in ReferenceFrameType::Last as usize..=ReferenceFrameType::AltRef as usize
             {
-                for i in 0..5 {
+                for i in 0..6 {
                     prev_gm_params[ref_frame][i] =
                         if i % 3 == 2 { 1 << WARPEDMODEL_PREC_BITS } else { 0 }
                 }
@@ -3408,7 +3444,7 @@ impl Parser {
                         return Err(format!("Invalid id_len {}", id_len));
                     }
                     fh.display_frame_id = r.0.read_bits::<u32>(id_len.try_into().unwrap())?;
-                    if ref_frame.display_frame_id != fh.display_frame_id || !ref_frame.ref_valid {
+                    if ref_frame.ref_frame_id != fh.display_frame_id || !ref_frame.ref_valid {
                         return Err("Invalid display_frame_id".into());
                     }
                 }
@@ -3440,6 +3476,7 @@ impl Parser {
                 self.load_reference_frame(&mut fh)?;
                 if fh.frame_type == FrameType::KeyFrame {
                     fh.refresh_frame_flags = ALL_FRAMES;
+                    self.current_frame_id = Some(fh.current_frame_id);
                 }
 
                 if film_grain_params_present {
@@ -3463,7 +3500,7 @@ impl Parser {
 
             fh.show_frame = r.0.read_bit()?;
 
-            if fh.show_frame && decoder_model_info_present_flag && equal_picture_interval {
+            if fh.show_frame && decoder_model_info_present_flag && !equal_picture_interval {
                 fh.frame_presentation_time =
                     r.0.read_bits::<u32>(frame_presentation_time_length_minus_1 as usize + 1)?;
             }
@@ -3515,36 +3552,35 @@ impl Parser {
         }
 
         if frame_id_numbers_present_flag {
-            self.prev_frame_id = self.current_frame_id;
-            self.current_frame_id = r.0.read_bits::<u32>(id_len.try_into().unwrap())?;
-            fh.current_frame_id = self.current_frame_id;
+            let current_frame_id = r.0.read_bits::<u32>(id_len.try_into().unwrap())?;
+            let prev_frame_id = self.current_frame_id.replace(current_frame_id);
+            fh.current_frame_id = current_frame_id;
 
             /* conformance checking, as per aom */
-            let have_prev_frame_id =
-                !(self.is_first_frame || fh.frame_type == FrameType::KeyFrame && fh.show_frame);
+            let prev_frame_id =
+                prev_frame_id.filter(|_| !(fh.frame_type == FrameType::KeyFrame && fh.show_frame));
 
-            if have_prev_frame_id {
+            if let Some(prev_frame_id) = prev_frame_id {
                 let frame_id_length =
                     additional_frame_id_length_minus_1 + delta_frame_id_length_minus_2 + 3;
 
-                let diff_frame_id = if self.current_frame_id > self.prev_frame_id {
-                    self.current_frame_id - self.prev_frame_id
+                let diff_frame_id = if current_frame_id > prev_frame_id {
+                    current_frame_id - prev_frame_id
                 } else {
                     if frame_id_length > 16 {
                         return Err(format!("Invalid frame_id_length {}", frame_id_length));
                     }
                     // An id of a sequence with longer ids may be past this one's range: the
                     // difference then wraps to one that is refused below.
-                    ((1 << frame_id_length) + self.current_frame_id)
-                        .wrapping_sub(self.prev_frame_id)
+                    ((1 << frame_id_length) + current_frame_id).wrapping_sub(prev_frame_id)
                 };
 
-                if self.prev_frame_id == self.current_frame_id
+                if prev_frame_id == current_frame_id
                     || diff_frame_id >= (1 << (frame_id_length - 1))
                 {
                     return Err(format!(
                         "Invalid frame_id: prev_frame_id = {}, current_frame_id = {}",
-                        self.prev_frame_id, self.current_frame_id
+                        prev_frame_id, current_frame_id
                     ));
                 }
             }
@@ -3554,25 +3590,22 @@ impl Parser {
             let shifted_diff_len = 1 << diff_len;
             let shifted_id_len = 1 << id_len;
 
-            for i in 0..NUM_REF_FRAMES {
-                if self.current_frame_id > shifted_diff_len {
-                    if self.ref_info[i].ref_frame_id > self.current_frame_id
-                        || self.ref_info[i].ref_frame_id
-                            < (self.current_frame_id - shifted_diff_len)
+            for ref_info in &mut self.ref_info {
+                if current_frame_id > shifted_diff_len {
+                    if ref_info.ref_frame_id > current_frame_id
+                        || ref_info.ref_frame_id < (current_frame_id - shifted_diff_len)
                     {
-                        self.ref_info[i].ref_valid = false;
+                        ref_info.ref_valid = false;
                     }
-                } else if self.ref_info[i].ref_frame_id > self.current_frame_id
-                    && self.ref_info[i].ref_frame_id
-                        < shifted_id_len + self.current_frame_id - shifted_diff_len
+                } else if ref_info.ref_frame_id > current_frame_id
+                    && ref_info.ref_frame_id < shifted_id_len + current_frame_id - shifted_diff_len
                 {
-                    self.ref_info[i].ref_valid = false;
+                    ref_info.ref_valid = false;
                 }
             }
         } else {
-            self.current_frame_id = 0;
-            self.prev_frame_id = self.current_frame_id;
-            fh.current_frame_id = self.current_frame_id;
+            self.current_frame_id = Some(0);
+            fh.current_frame_id = 0;
         }
 
         if fh.frame_type == FrameType::SwitchFrame {
@@ -3680,7 +3713,7 @@ impl Parser {
                     let shifted_id_len = 1 << id_len;
 
                     expected_frame_id[i] =
-                        (self.current_frame_id + shifted_id_len - delta_frame_id) % shifted_id_len;
+                        (fh.current_frame_id + shifted_id_len - delta_frame_id) % shifted_id_len;
 
                     let actual_frame_id = self.ref_info[fh.ref_frame_idx[i] as usize].ref_frame_id;
 
@@ -4046,10 +4079,41 @@ impl Parser {
         }
     }
 
-    /// Forget the frame being parsed, whose other OBUs will not come: the next frame header is
-    /// parsed as a new frame's, not taken for a copy of that one's.
+    /// Forget the frame being parsed and the rest of its temporal unit, which will not come: what
+    /// is read next starts a unit, and the next frame header is parsed as a new frame's, not taken
+    /// for a copy of that one's nor compared with its frame id.
     pub fn abandon_frame(&mut self) {
         self.seen_frame_header = false;
+        self.current_frame_id = None;
+        if let StreamFormat::AnnexB(annexb_state) = &mut self.stream_format {
+            *annexb_state = Default::default();
+        }
+    }
+
+    /// Whether tiles of the frame whose header was parsed last are still to come.
+    pub fn is_in_frame(&self) -> bool {
+        self.seen_frame_header
+    }
+
+    /// Where the parser is, before an OBU that may have to be read again.
+    pub fn position(&self) -> ParserPosition {
+        ParserPosition {
+            stream_format: self.stream_format.clone(),
+            should_probe_for_annexb: self.should_probe_for_annexb,
+            seen_frame_header: self.seen_frame_header,
+            tile_num: self.tile_num,
+            current_frame_id: self.current_frame_id,
+        }
+    }
+
+    /// Go back to `position` to read the OBU after it again. The rest of what a frame header sets
+    /// in the parser depends on nothing it set there, so parsing it again sets the same.
+    pub fn rewind(&mut self, position: ParserPosition) {
+        self.stream_format = position.stream_format;
+        self.should_probe_for_annexb = position.should_probe_for_annexb;
+        self.seen_frame_header = position.seen_frame_header;
+        self.tile_num = position.tile_num;
+        self.current_frame_id = position.current_frame_id;
     }
 
     /// Implements 7.20. This function should be called right after decoding a
@@ -4084,8 +4148,8 @@ impl Parser {
                 ref_info.ref_render_width = fh.render_width;
                 ref_info.ref_render_height = fh.render_height;
                 ref_info.ref_order_hint = fh.order_hint;
-                ref_info.ref_mi_cols = self.mi_cols;
-                ref_info.ref_mi_rows = self.mi_rows;
+                ref_info.ref_mi_cols = fh.mi_cols;
+                ref_info.ref_mi_rows = fh.mi_rows;
                 ref_info.ref_subsampling_x = subsampling_x;
                 ref_info.ref_subsampling_y = subsampling_y;
                 ref_info.ref_bit_depth = bit_depth;
@@ -4093,7 +4157,6 @@ impl Parser {
                 ref_info.global_motion_params = fh.global_motion_params.clone();
                 ref_info.loop_filter_params = fh.loop_filter_params.clone();
                 ref_info.tile_info = fh.tile_info.clone();
-                ref_info.display_frame_id = fh.display_frame_id;
                 ref_info.showable_frame = fh.showable_frame;
 
                 if film_grain_params_present {
@@ -4150,10 +4213,8 @@ impl Default for Parser {
             last_frame_header: Default::default(),
             operating_point_idc: Default::default(),
             should_probe_for_annexb: true,
-            is_first_frame: Default::default(),
             mi_cols: Default::default(),
             mi_rows: Default::default(),
-            prev_frame_id: Default::default(),
             current_frame_id: Default::default(),
             ref_info: Default::default(),
             mi_col_starts: [0; MAX_TILE_COLS + 1],
@@ -4180,11 +4241,9 @@ impl Clone for Parser {
             last_frame_header: self.last_frame_header.clone(),
             operating_point_idc: self.operating_point_idc,
             should_probe_for_annexb: self.should_probe_for_annexb,
-            is_first_frame: self.is_first_frame,
             ref_info: self.ref_info.clone(),
             mi_cols: self.mi_cols,
             mi_rows: self.mi_rows,
-            prev_frame_id: self.prev_frame_id,
             current_frame_id: self.current_frame_id,
             mi_col_starts: self.mi_col_starts,
             mi_row_starts: self.mi_row_starts,
@@ -4200,6 +4259,14 @@ impl Clone for Parser {
 }
 
 #[cfg(test)]
+#[path = "annexb_tests.rs"]
+mod annexb_tests;
+
+#[cfg(test)]
+#[path = "dropped_obu_tests.rs"]
+mod dropped_obu_tests;
+
+#[cfg(test)]
 #[path = "film_grain_point_order_tests.rs"]
 mod film_grain_point_order_tests;
 
@@ -4208,16 +4275,36 @@ mod film_grain_point_order_tests;
 mod film_grain_tests;
 
 #[cfg(test)]
+#[path = "frame_id_tests.rs"]
+mod frame_id_tests;
+
+#[cfg(test)]
+#[path = "global_motion_tests.rs"]
+mod global_motion_tests;
+
+#[cfg(test)]
 #[path = "invalid_stream_tests.rs"]
 mod invalid_stream_tests;
+
+#[cfg(test)]
+#[path = "reserved_values_tests.rs"]
+mod reserved_values_tests;
 
 #[cfg(test)]
 #[path = "setup_shear_tests.rs"]
 mod setup_shear_tests;
 
 #[cfg(test)]
+#[path = "shown_key_frame_tests.rs"]
+mod shown_key_frame_tests;
+
+#[cfg(test)]
 #[path = "tile_group_tests.rs"]
 mod tile_group_tests;
+
+#[cfg(test)]
+#[path = "timing_info_tests.rs"]
+mod timing_info_tests;
 
 #[cfg(test)]
 mod tests {

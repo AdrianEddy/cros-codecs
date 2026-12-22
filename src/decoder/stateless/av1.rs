@@ -34,6 +34,16 @@ use crate::decoder::BlockingMode;
 use crate::decoder::DecodedHandle;
 use crate::Resolution;
 
+#[cfg(test)]
+mod frame_end_tests;
+#[cfg(test)]
+mod frame_size_tests;
+#[cfg(test)]
+mod repeated_sequence_tests;
+#[cfg(test)]
+mod retry_tests;
+#[cfg(test)]
+mod spatial_layer_tests;
 #[cfg(feature = "v4l2")]
 mod v4l2;
 #[cfg(feature = "vaapi")]
@@ -43,7 +53,9 @@ mod vaapi;
 pub trait StatelessAV1DecoderBackend:
     StatelessDecoderBackend + StatelessDecoderBackendPicture<Av1>
 {
-    /// Called when a new Sequence Header OBU is parsed. The
+    /// Called when a new Sequence Header OBU is parsed, and only then: a frame may be smaller than
+    /// the largest of its sequence, and its header, which
+    /// [`new_picture`](StatelessAV1DecoderBackend::new_picture) is given, says so. The
     /// `highest_spatial_layer` argument refers to the maximum layer selected by
     /// the client through `set_operating_point()` and the scalability
     /// information present in the stream, if any.
@@ -143,6 +155,10 @@ pub struct AV1DecoderState<H: DecodedHandle, P> {
     /// For SVC streams, we only want to output the highest layer possible given
     /// the choice of operating point.
     highest_spatial_layer: Option<u32>,
+
+    /// The picture of the highest layer so far in a temporal unit that has not had
+    /// `highest_spatial_layer` yet: the one to output if the unit ends without it.
+    lower_layer: Option<H>,
 }
 
 impl<H, P> Default for AV1DecoderState<H, P>
@@ -158,6 +174,7 @@ where
             current_pic: Default::default(),
             frame_count: Default::default(),
             highest_spatial_layer: Default::default(),
+            lower_layer: Default::default(),
         }
     }
 }
@@ -200,21 +217,29 @@ where
         }
     }
 
-    /// Refuse the frame of `header` if it shows or refers to a lost one.
+    /// Refuse the frame of `header` if it shows or refers to a lost one, or to none at all: a new
+    /// sequence that does not start with a key frame leaves the decoder without any.
     fn check_references(&self, header: &FrameHeaderObu) -> Result<(), DecodeError> {
         let used = if header.show_existing_frame {
             1 << header.frame_to_show_map_idx
         } else if header.frame_is_intra {
-            0
+            return Ok(());
         } else {
-            header.ref_frame_idx.iter().fold(0, |used, slot| used | 1 << slot)
+            header.ref_frame_idx.iter().fold(0u32, |used, slot| used | 1 << slot)
         };
-        match used & self.lost_references {
-            0 => Ok(()),
-            lost => Err(DecodeError::LostReferences(anyhow!(
+        let lost = used & self.lost_references;
+        if lost != 0 {
+            return Err(DecodeError::LostReferences(anyhow!(
                 "the frame uses reference slots {lost:#010b}, whose frames were not decoded"
-            ))),
+            )));
         }
+        let mut held = self.reference_frames.iter().enumerate().filter(|(_, held)| held.is_some());
+        if !held.any(|(slot, _)| used & 1 << slot != 0) {
+            return Err(DecodeError::LostReferences(anyhow!(
+                "the frame uses reference slots {used:#010b}, which hold no frame"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -382,12 +407,10 @@ where
                 None => self.ready_queue.push(handle),
                 Some(highest_spatial_layer) => {
                     if header.obu_header.spatial_id >= highest_spatial_layer {
+                        self.codec.lower_layer = None;
                         self.ready_queue.push(handle);
                     } else {
-                        log::debug!(
-                            "Dropping frame with spatial_id {}",
-                            header.obu_header.spatial_id
-                        );
+                        self.codec.lower_layer = Some(handle);
                     }
                 }
             }
@@ -396,6 +419,14 @@ where
         self.codec.parser.ref_frame_update(&header).map_err(|err| anyhow!(err))?;
         self.codec.frame_count += 1;
         Ok(())
+    }
+
+    /// The temporal unit is over: output the highest layer it had, if that is not the highest of
+    /// the operating point, which was output when it came (7.18.1).
+    fn end_temporal_unit(&mut self) {
+        if let Some(handle) = self.codec.lower_layer.take() {
+            self.ready_queue.push(handle);
+        }
     }
 
     /// Process one OBU of a temporal unit, `last_of_unit` when nothing of the unit follows it.
@@ -463,7 +494,7 @@ where
                     _ => self.codec.stream_info.as_ref(),
                 };
                 let sequence_differs = match stream_info {
-                    Some(old_stream_info) => *old_stream_info.seq_header != *sequence,
+                    Some(old_stream_info) => !old_stream_info.seq_header.is_repeated_by(&sequence),
                     None => true,
                 };
 
@@ -496,30 +527,21 @@ where
                         sequence.seq_profile,
                         sequence.bit_depth
                     );
+                    // No frame refers to the sequence before: this one starts at a shown key
+                    // frame. A backend that mapped those pictures would look for them in the
+                    // decode context it creates for this one.
+                    self.codec.reference_frames = Default::default();
                     /* there is nothing to drain, much like vp8 and vp9 */
                     self.codec.highest_spatial_layer = self.codec.parser.highest_operating_point();
 
-                    let stream_info = match &self.codec.parser.last_frame_header {
-                        Some(fh) => StreamInfo {
-                            seq_header: sequence.clone(),
-                            render_width: fh.render_width,
-                            render_height: fh.render_height,
-                        },
-                        None => StreamInfo {
-                            seq_header: sequence.clone(),
-                            render_width: sequence.max_frame_width_minus_1 as u32 + 1,
-                            render_height: sequence.max_frame_height_minus_1 as u32 + 1,
-                        },
-                    };
+                    let stream_info = StreamInfo { seq_header: sequence };
                     self.backend.change_stream_info(&stream_info)?;
                     self.await_format_change(stream_info);
                 }
             }
             ParsedObu::FrameHeader(frame_header) => {
                 if self.codec.current_pic.is_some() {
-                    /* submit this frame immediately, as we need to update the
-                     * DPB and the reference info state *before* processing the
-                     * next frame */
+                    /* a frame whose last tiles did not come */
                     self.submit_frame(timestamp)?;
                 }
                 self.decode_frame_header(frame_header, timestamp, alloc_cb)?;
@@ -528,31 +550,14 @@ where
                 self.decode_tile_group(tile_group)?;
             }
             ParsedObu::Frame(frame) => {
-                let stream_info =
-                    self.codec.stream_info.as_ref().ok_or(DecodeError::DecoderError(anyhow!(
-                        "broken stream: a picture is being decoded without a sequence header"
-                    )))?;
-                if stream_info.render_width != frame.header.render_width
-                    || stream_info.render_height != frame.header.render_height
-                {
-                    let new_stream_info = StreamInfo {
-                        seq_header: stream_info.seq_header.clone(),
-                        render_width: frame.header.render_width,
-                        render_height: frame.header.render_height,
-                    };
-                    self.backend.change_stream_info(&new_stream_info)?;
-                }
+                self.decode_frame(frame, timestamp, alloc_cb)?;
+            }
+            ParsedObu::TemporalDelimiter => {
                 if self.codec.current_pic.is_some() {
-                    /* submit this frame immediately, as we need to update the
-                     * DPB and the reference info state *before* processing the
-                     * next frame */
+                    /* a frame whose last tiles did not come */
                     self.submit_frame(timestamp)?;
                 }
-                self.decode_frame(frame, timestamp, alloc_cb)?;
-                /* submit this frame immediately, as we need to update the
-                 * DPB and the reference info state *before* processing the
-                 * next frame */
-                self.submit_frame(timestamp)?;
+                self.end_temporal_unit();
             }
             ParsedObu::TileList => {
                 return Err(DecodeError::DecoderError(anyhow!(
@@ -564,8 +569,11 @@ where
             }
         }
 
-        /* Submit the last frame if we have reached the end of the temporal unit. */
-        if last_of_unit && self.codec.current_pic.is_some() {
+        /* Submit a frame with its last tile, as we need to update the DPB and the reference info
+         * state *before* parsing the next frame's header. One whose last tiles do not come ends
+         * with its temporal unit. */
+        let frame_ended = last_of_unit || !self.codec.parser.is_in_frame();
+        if frame_ended && self.codec.current_pic.is_some() {
             self.submit_frame(timestamp)?;
         }
 
@@ -593,37 +601,53 @@ where
             <<B as StatelessDecoderBackend>::Handle as DecodedHandle>::Frame,
         >,
     ) -> Result<usize, DecodeError> {
-        let obu = match self.codec.parser.read_obu(bitstream) {
-            Ok(ObuAction::Process(obu)) => obu,
+        let position = self.codec.parser.position();
+        let (obu_length, obu) = match self.codec.parser.read_obu(bitstream) {
+            Ok(ObuAction::Process(obu)) => (obu.bytes_used, Some(obu)),
             // This OBU should be dropped.
-            Ok(ObuAction::Drop(length)) => return Ok(length as usize),
+            Ok(ObuAction::Drop(length)) => (length as usize, None),
             Err(why) => {
                 let refused = self.codec.refused(why);
                 self.codec.drop_unit(false);
+                self.end_temporal_unit();
                 return Err(refused);
             }
         };
-        let obu_length = obu.bytes_used;
         let last_of_unit = bitstream.len() == obu_length;
 
-        match self.process_obu(timestamp, obu, last_of_unit, alloc_cb) {
-            Ok(()) => Ok(obu_length),
+        let processed = match obu {
+            Some(obu) => self.process_obu(timestamp, obu, last_of_unit, alloc_cb),
+            None => Ok(()),
+        };
+        match processed {
+            Ok(()) => {
+                if last_of_unit {
+                    self.end_temporal_unit();
+                }
+                Ok(obu_length)
+            }
             // The OBU comes again.
-            Err(e @ (DecodeError::NotEnoughOutputBuffers(_) | DecodeError::CheckEvents)) => Err(e),
+            Err(e @ (DecodeError::NotEnoughOutputBuffers(_) | DecodeError::CheckEvents)) => {
+                self.codec.parser.rewind(position);
+                Err(e)
+            }
             Err(DecodeError::ParseFrameError(why)) => {
                 let refused = self.codec.refused(why);
                 self.codec.drop_unit(false);
+                self.end_temporal_unit();
                 Err(refused)
             }
             Err(e) => {
                 self.codec.drop_unit(last_of_unit);
+                self.end_temporal_unit();
                 Err(e)
             }
         }
     }
 
     fn flush(&mut self) -> Result<(), super::DecodeError> {
-        // Note: all the submitted frames are already in the ready queue.
+        // Note: all the other submitted frames are already in the ready queue.
+        self.end_temporal_unit();
         self.codec.reference_frames = Default::default();
         self.codec.lost_references = 0;
         self.codec.current_pic = None;

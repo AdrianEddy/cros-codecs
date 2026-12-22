@@ -455,13 +455,13 @@ fn av1_kind(obu: &[u8]) -> u8 {
 const AV1_TEMPORAL_DELIMITER: u8 = 2;
 const AV1_FRAME: u8 = 6;
 
-/// The unit with a reserved bit set in the header of its first frame's OBU, which is refused
-/// before its type is read.
-fn av1_reserved_bit(unit: &AccessUnit) -> Vec<Vec<u8>> {
+/// The unit with its first frame's OBU said to have no size, which is refused: in the low-overhead
+/// format each has one.
+fn av1_no_size(unit: &AccessUnit) -> Vec<Vec<u8>> {
     let obus = av1_obus(&unit.parts[0]);
     let first = obus.iter().position(|o| av1_kind(o) == AV1_FRAME).unwrap_or(0);
     let damaged = obus.iter().enumerate().flat_map(|(i, obu)| {
-        obu.iter().enumerate().map(move |(at, byte)| byte | u8::from(i == first && at == 0))
+        obu.iter().enumerate().map(move |(at, byte)| byte & !(u8::from(i == first && at == 0) << 1))
     });
     vec![damaged.collect()]
 }
@@ -496,8 +496,7 @@ fn av1_decodes_right_from_the_key_frame_after_a_lost_picture() {
         if !decodes {
             continue;
         }
-        let ways =
-            [Loss::Refused(av1_reserved_bit), Loss::Refused(av1_cut_header), Loss::FailedSubmit];
+        let ways = [Loss::Refused(av1_no_size), Loss::Refused(av1_cut_header), Loss::FailedSubmit];
         for (how, found) in ways.into_iter().zip(&mut found) {
             *found += usize::from(assert_recovers::<Av1>(&stream, &clean, lost, how));
         }

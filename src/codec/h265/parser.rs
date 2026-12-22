@@ -4313,14 +4313,7 @@ impl Parser {
                 }
                 let mut offsets = Vec::with_capacity(count);
                 for _ in 0..count {
-                    // `read_bits` stops at 31 bits, and `offset_len_minus1`
-                    // may be 31: a 32-bit offset is read as two halves.
-                    let offset = if num_bits == 32 {
-                        (r.read_bits::<u32>(16)? << 16) | r.read_bits::<u32>(16)?
-                    } else {
-                        r.read_bits(num_bits)?
-                    };
-                    offsets.push(offset);
+                    offsets.push(r.read_bits(num_bits)?);
                 }
                 hdr.entry_point_offset_minus1 = offsets;
             }

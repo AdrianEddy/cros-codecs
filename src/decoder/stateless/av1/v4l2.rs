@@ -51,7 +51,7 @@ impl V4l2StreamInfo for &StreamInfo {
     }
 
     fn visible_rect(&self) -> Rect {
-        Rect::from(((0, 0), (self.render_width, self.render_height)))
+        Rect::from(self.coded_size())
     }
 }
 
