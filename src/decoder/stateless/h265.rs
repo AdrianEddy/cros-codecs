@@ -1407,6 +1407,17 @@ where
         Ok(())
     }
 
+    fn finish_access_unit(&mut self) -> Result<(), DecodeError> {
+        if let Some(cur_pic) = self.codec.current_pic.take() {
+            self.finish_picture(cur_pic)?;
+        }
+        while let Some(pic) = self.codec.dpb.bump(false) {
+            self.ready_queue.push(pic.1);
+        }
+
+        Ok(())
+    }
+
     fn next_event(&mut self) -> Option<DecoderEvent<B::Handle>> {
         let event = self.query_next_event(|decoder, sps| {
             // Apply the SPS settings to the decoder so we don't enter the AwaitingFormat state

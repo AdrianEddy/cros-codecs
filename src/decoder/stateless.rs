@@ -244,6 +244,22 @@ pub trait StatelessVideoDecoder {
     /// [`next_event`]: StatelessVideoDecoder::next_event
     fn flush(&mut self) -> Result<(), DecodeError>;
 
+    /// Finish the access unit whose every unit has been passed to [`decode`], and make its picture
+    /// and those waiting for output ready.
+    ///
+    /// [`decode`] sees that a picture is whole at the first unit of the next one, and outputs it
+    /// once the stream's reorder limits say no earlier one can follow. Both cost a live stream
+    /// time: its next unit is a frame away. A client that knows where its access units end, and
+    /// that the stream's output order is its decoding order, calls this after each. References
+    /// stay in place, and decoding goes on with the next unit.
+    ///
+    /// Does nothing for a codec whose units hold whole frames.
+    ///
+    /// [`decode`]: StatelessVideoDecoder::decode
+    fn finish_access_unit(&mut self) -> Result<(), DecodeError> {
+        Ok(())
+    }
+
     fn stream_info(&self) -> Option<&StreamInfo>;
 
     /// Returns the next event, if there is any pending.
@@ -310,6 +326,10 @@ where
 
     fn flush(&mut self) -> Result<(), DecodeError> {
         self.0.flush()
+    }
+
+    fn finish_access_unit(&mut self) -> Result<(), DecodeError> {
+        self.0.finish_access_unit()
     }
 
     fn stream_info(&self) -> Option<&StreamInfo> {
@@ -538,6 +558,9 @@ fn clear_awaiting_format_event(event: &EventFd) {
 
 #[cfg(test)]
 mod failed_submit_flush_tests;
+
+#[cfg(test)]
+mod finish_access_unit_tests;
 
 #[cfg(test)]
 mod host_backend;
