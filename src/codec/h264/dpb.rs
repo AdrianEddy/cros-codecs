@@ -417,7 +417,9 @@ impl<T: Clone> Dpb<T> {
     /// Outputs every picture waiting for it, by continuously invoking the bumping process. The
     /// references stay.
     pub fn output_all(&mut self) -> Vec<Option<T>> {
-        std::iter::from_fn(|| self.bump()).collect()
+        let pics = std::iter::from_fn(|| self.bump()).collect();
+        self.remove_unused();
+        pics
     }
 
     /// Drains the DPB by continuously invoking the bumping process.

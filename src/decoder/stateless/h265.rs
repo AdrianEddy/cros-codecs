@@ -554,6 +554,10 @@ pub struct H265DecoderState<H: DecodedHandle, P> {
     /// calls to `decode`.
     current_pic: Option<CurrentPicState<H, P>>,
 
+    /// Skip trailing slice segments (`first_slice_segment_in_pic_flag == 0`) until the next
+    /// picture begins (after a dropped RASL picture, a failed slice, or a stray continuation).
+    skip_slices: bool,
+
     pending_pps: Vec<Nalu<'static>>,
 }
 
@@ -575,6 +579,7 @@ where
             irap_no_rasl_output_flag: Default::default(),
             last_independent_slice_header: Default::default(),
             current_pic: Default::default(),
+            skip_slices: false,
             pending_pps: Default::default(),
         }
     }
@@ -1253,13 +1258,31 @@ where
             | NaluType::RaslN
             | NaluType::RaslR
             | NaluType::CraNut => {
-                let mut slice = self
-                    .codec
-                    .parser
-                    .parse_slice_header(nalu)
-                    .map_err(|err| DecodeError::ParseFrameError(err))?;
+                let continues_picture = nalu.as_ref().get(2).is_some_and(|byte| byte & 0x80 == 0);
+                let mut slice = self.codec.parser.parse_slice_header(nalu).map_err(|err| {
+                    if continues_picture && !self.codec.skip_slices {
+                        self.codec.current_pic = None;
+                    }
+                    self.codec.skip_slices = true;
+                    DecodeError::ParseFrameError(err)
+                })?;
 
                 let first_slice_segment_in_pic_flag = slice.header.first_slice_segment_in_pic_flag;
+
+                if first_slice_segment_in_pic_flag {
+                    self.codec.skip_slices = false;
+                } else if self.codec.skip_slices {
+                    log::debug!("Skipping a slice segment of a picture that is not decoded");
+                    return Ok(());
+                } else if self.codec.current_pic.is_none() {
+                    log::debug!(
+                        "Skipping a continuation slice segment with no picture in progress"
+                    );
+                    self.codec.skip_slices = true;
+                    return Err(DecodeError::LostReferences(anyhow!(
+                        "slice segment with first_slice_segment_in_pic_flag == 0 has no picture in progress"
+                    )));
+                }
 
                 if slice.header.dependent_slice_segment_flag {
                     let previous_independent_header = self.codec.last_independent_slice_header.as_ref().ok_or(anyhow!("Cannot process an dependent slice without first processing and independent one"))?.clone();
@@ -1272,18 +1295,33 @@ where
 
                 let cur_pic = match self.codec.current_pic.take() {
                     // No current picture, start a new one.
-                    None => self.begin_picture(timestamp, &slice, alloc_cb)?,
+                    None => self.begin_picture(timestamp, &slice, alloc_cb),
                     Some(cur_pic) if first_slice_segment_in_pic_flag => {
                         self.finish_picture(cur_pic)?;
-                        self.begin_picture(timestamp, &slice, alloc_cb)?
+                        self.begin_picture(timestamp, &slice, alloc_cb)
                     }
-                    Some(cur_pic) => Some(cur_pic),
-                };
+                    Some(cur_pic) => Ok(Some(cur_pic)),
+                }
+                .inspect_err(|e| {
+                    if !matches!(
+                        e,
+                        DecodeError::NotEnoughOutputBuffers(_) | DecodeError::CheckEvents
+                    ) {
+                        self.codec.skip_slices = true;
+                    }
+                })?;
 
                 // Picture may have been dropped during begin_picture()
-                if let Some(mut cur_pic) = cur_pic {
-                    self.handle_slice(&mut cur_pic, &slice)?;
-                    self.codec.current_pic = Some(cur_pic);
+                match cur_pic {
+                    Some(mut cur_pic) => {
+                        self.handle_slice(&mut cur_pic, &slice).inspect_err(|_| {
+                            self.codec.skip_slices = true;
+                        })?;
+                        self.codec.current_pic = Some(cur_pic);
+                    }
+                    None => {
+                        self.codec.skip_slices = true;
+                    }
                 }
             }
 
@@ -1403,11 +1441,18 @@ where
         // dropped instead of decoded against missing references. FFmpeg's
         // `hevc_decode_flush` sets its `eos` for the same reason.
         self.codec.first_picture_after_eos = true;
+        self.codec.skip_slices = false;
+        self.codec.last_independent_slice_header = None;
 
         Ok(())
     }
 
     fn finish_access_unit(&mut self) -> Result<(), DecodeError> {
+        if !matches!(self.decoding_state, DecodingState::Decoding) {
+            return Ok(());
+        }
+        self.codec.skip_slices = false;
+        self.codec.last_independent_slice_header = None;
         if let Some(cur_pic) = self.codec.current_pic.take() {
             self.finish_picture(cur_pic)?;
         }

@@ -131,14 +131,16 @@ impl<W: Write> ObuWriter<W> {
         Ok(bytes)
     }
 
+    /// Writes signed integer converted from an n-bit unsigned integer (two's complement).
+    /// Corresponds to `su(n)` in AV1 spec defined in 4.10.6.
     pub fn write_su<T: Into<i32>>(&mut self, bits: usize, value: T) -> ObuWriterResult<usize> {
-        let mut value: i32 = value.into();
-        if value < 0 {
-            value += 1 << bits;
+        if bits == 0 || bits > 32 {
+            return Err(ObuWriterError::BitWriterError(BitWriterError::InvalidBitCount));
         }
 
-        assert!(value >= 0);
-        self.write_f(bits, value.unsigned_abs())
+        let value: i32 = value.into();
+        let mask = u32::MAX >> (32 - bits);
+        self.write_f(bits, (value as u32) & mask)
     }
 
     pub fn aligned(&self) -> bool {
@@ -222,6 +224,41 @@ mod tests {
             let read = Reader::new(&buf).read_su(bits as usize).unwrap();
 
             assert_eq!(read, value, "failed testing {}", value);
+        }
+    }
+
+    #[test]
+    fn test_su_edge_widths() {
+        // Invalid bit counts must return InvalidBitCount.
+        let mut buf = Vec::<u8>::new();
+        assert!(matches!(
+            ObuWriter::new(&mut buf).write_su(0, 0),
+            Err(ObuWriterError::BitWriterError(BitWriterError::InvalidBitCount))
+        ));
+        assert!(matches!(
+            ObuWriter::new(&mut buf).write_su(33, 0),
+            Err(ObuWriterError::BitWriterError(BitWriterError::InvalidBitCount))
+        ));
+
+        // bits == 31 with negative values must not overflow 1i32 << 31.
+        for &(val, expected_bits) in &[
+            (-1i32, 0x7fff_ffffu32),
+            (-(1i32 << 30), 0x4000_0000u32),
+            ((1i32 << 30) - 1, 0x3fff_ffffu32),
+            (0i32, 0u32),
+        ] {
+            let mut buf = Vec::<u8>::new();
+            assert_eq!(ObuWriter::new(&mut buf).write_su(31, val).unwrap(), 31);
+            let raw = Reader::new(&buf).0.read_bits::<u32>(31).unwrap();
+            assert_eq!(raw, expected_bits, "failed 31-bit su for {val}");
+        }
+
+        // bits == 32 full two's complement range.
+        for &(val, expected_bits) in &[(i32::MIN, 0x8000_0000u32), (-1i32, 0xffff_ffffu32)] {
+            let mut buf = Vec::<u8>::new();
+            assert_eq!(ObuWriter::new(&mut buf).write_su(32, val).unwrap(), 32);
+            let raw = Reader::new(&buf).0.read_bits::<u32>(32).unwrap();
+            assert_eq!(raw, expected_bits, "failed 32-bit su for {val}");
         }
     }
 }

@@ -1481,6 +1481,16 @@ where
                 } else if self.codec.skip_slices {
                     debug!("Skipping a slice of a picture that is not decoded");
                     return Ok(());
+                } else if self.codec.current_pic.is_none() {
+                    debug!(
+                        "Skipping a continuation slice (first_mb_in_slice={}) with no picture in progress",
+                        slice.header.first_mb_in_slice
+                    );
+                    self.codec.lose_picture(nal_ref_idc);
+                    return Err(DecodeError::LostReferences(anyhow!(
+                        "slice with first_mb_in_slice {} has no picture in progress",
+                        slice.header.first_mb_in_slice
+                    )));
                 }
                 self.process_slice(timestamp, &slice, alloc_cb).inspect_err(|e| {
                     // Short of buffers or events, the slice comes again.
@@ -1615,6 +1625,10 @@ where
     }
 
     fn finish_access_unit(&mut self) -> Result<(), DecodeError> {
+        if !matches!(self.decoding_state, DecodingState::Decoding) {
+            return Ok(());
+        }
+        self.codec.skip_slices = false;
         if let Some(cur_pic) = self.codec.current_pic.take() {
             self.finish_picture(cur_pic)?;
         }

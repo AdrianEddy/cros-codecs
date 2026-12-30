@@ -7,7 +7,6 @@ use std::fmt;
 use std::io::Cursor;
 use std::io::Read;
 use std::io::Seek;
-use std::io::SeekFrom;
 use std::io::Write;
 use std::marker::PhantomData;
 
@@ -139,13 +138,23 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// Returns the amount of bits left in the stream
-    pub fn num_bits_left(&mut self) -> usize {
-        let cur_pos = self.data.position();
-        // This should always be safe to unwrap.
-        let end_pos = self.data.seek(SeekFrom::End(0)).unwrap();
-        let _ = self.data.seek(SeekFrom::Start(cur_pos));
-        ((end_pos - cur_pos) as usize) * 8 + self.num_remaining_bits_in_curr_byte
+    /// Returns the amount of bits left in the stream.
+    pub fn num_bits_left(&self) -> usize {
+        let remaining_bytes = usize::try_from(self.data.position())
+            .map_or(0, |pos| self.data.get_ref().len().saturating_sub(pos));
+        remaining_bytes * 8 + self.num_remaining_bits_in_curr_byte
+    }
+
+    /// Returns `true` if the reader is already byte-aligned or every remaining unread bit in the
+    /// current byte is `1` (H.264 `cabac_alignment_one_bit`, clause 7.3.4).
+    pub fn remaining_bits_in_byte_all_ones(&self) -> bool {
+        let rem = self.num_remaining_bits_in_curr_byte;
+        if rem == 0 || rem == 8 {
+            true
+        } else {
+            let mask = (1u8 << rem) - 1;
+            (self.curr_byte & mask) == mask
+        }
     }
 
     /// Returns the number of emulation-prevention bytes read so far.
@@ -767,5 +776,42 @@ mod tests {
         assert_eq!(reader.read_bits::<u32>(8).unwrap(), 0x00);
         assert_eq!(reader.read_bits::<u32>(8).unwrap(), 0x00);
         assert_eq!(reader.read_bits::<u32>(8).unwrap(), 0x01);
+    }
+
+    #[test]
+    fn remaining_bits_in_byte_all_ones_checks() {
+        // Initially byte-aligned (num_remaining_bits_in_curr_byte == 0).
+        let mut reader = BitReader::new(&[0b1010_1111, 0b0000_0101], false);
+        assert!(reader.remaining_bits_in_byte_all_ones());
+        assert_eq!(reader.num_bits_left(), 16);
+
+        // After 1 bit, remaining 7 bits are 010_1111 (not all ones).
+        assert_eq!(reader.read_bits::<u32>(1).unwrap(), 1);
+        assert!(!reader.remaining_bits_in_byte_all_ones());
+        assert_eq!(reader.num_bits_left(), 15);
+
+        // After 4 bits total, remaining 4 bits are 1111 (all ones).
+        assert_eq!(reader.read_bits::<u32>(3).unwrap(), 0b010);
+        assert!(reader.remaining_bits_in_byte_all_ones());
+        assert_eq!(reader.num_bits_left(), 12);
+
+        // Advance to byte boundary (num_remaining_bits_in_curr_byte == 0).
+        assert_eq!(reader.read_bits::<u32>(4).unwrap(), 0b1111);
+        assert!(reader.remaining_bits_in_byte_all_ones());
+        assert_eq!(reader.num_bits_left(), 8);
+
+        // After 5 bits of second byte (0000_0), remaining 3 bits are 101 (not all ones).
+        assert_eq!(reader.read_bits::<u32>(5).unwrap(), 0);
+        assert!(!reader.remaining_bits_in_byte_all_ones());
+        // After 2 more bits (10), remaining 1 bit is 1 (all ones).
+        assert_eq!(reader.read_bits::<u32>(2).unwrap(), 0b10);
+        assert!(reader.remaining_bits_in_byte_all_ones());
+        assert_eq!(reader.num_bits_left(), 1);
+
+        // Even when has_more_rsbp_data() preloads the next byte (rem == 8), byte-aligned is true.
+        let mut aligned = BitReader::new(&[0x00, 0x80], true);
+        assert!(aligned.has_more_rsbp_data());
+        assert_eq!(aligned.num_remaining_bits_in_curr_byte, 8);
+        assert!(aligned.remaining_bits_in_byte_all_ones());
     }
 }

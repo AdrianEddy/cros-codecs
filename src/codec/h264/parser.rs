@@ -422,6 +422,11 @@ pub struct SliceHeader {
 
     /// Number of emulation prevention bytes (EPB) in this slice_header()
     pub n_emulation_prevention_bytes: usize,
+
+    /// Whether the bits between the end of `slice_header()` and the first byte of slice data
+    /// satisfy byte alignment (H.264 7.3.4: all `cabac_alignment_one_bit` equal to 1 when CABAC
+    /// is active; always `true` for CAVLC). Ignored by decoding; used by encoder self-checks.
+    pub alignment_ok: bool,
 }
 
 impl SliceHeader {
@@ -2708,6 +2713,14 @@ impl Parser {
         header.header_bit_size = (nalu.size - epb) * 8 - r.num_bits_left();
 
         header.n_emulation_prevention_bytes = epb;
+
+        header.alignment_ok = if pps.entropy_coding_mode_flag {
+            // H.264 7.3.4: `slice_data()` begins with `while (!byte_aligned()) cabac_alignment_one_bit`
+            // (all 1s up to the byte boundary).
+            r.remaining_bits_in_byte_all_ones()
+        } else {
+            true
+        };
 
         Ok(Slice { header, nalu })
     }

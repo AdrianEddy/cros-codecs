@@ -9,12 +9,13 @@ edition = "2021"
 
 [features]
 default = []
-backend = ["anyhow", "byteorder", "thiserror", "crc32fast", "nix", "gbm", "gbm-sys", "drm", "drm-fourcc", "zerocopy"]
+backend = ["anyhow", "arrayvec", "byteorder", "thiserror", "crc32fast", "nix", "gbm", "gbm-sys", "drm", "drm-fourcc", "zerocopy"]
 vaapi = ["libva", "backend"]
 v4l2 = ["v4l2r", "backend"]
 
 [dependencies]
 anyhow = { version = "1.0.75", optional = true }
+arrayvec = { version = "0.7", optional = true }
 byteorder = { version = "1.4.3", optional = true }
 # The owner's cros-libva fork (branch `mc/oxivideo`, from upstream 59384456):
 # `Config::query_surface_attributes` hands libva its count as a mutable

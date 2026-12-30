@@ -3,10 +3,11 @@
 // found in the LICENSE file.
 
 use std::fmt;
+use std::io::Cursor;
 use std::io::Write;
 use std::num::TryFromIntError;
 
-use crate::codec::av1::helpers::clip3;
+use crate::codec::av1::helpers;
 use crate::codec::av1::parser::BitDepth;
 use crate::codec::av1::parser::ChromaSamplePosition;
 use crate::codec::av1::parser::ColorPrimaries;
@@ -30,6 +31,10 @@ use crate::codec::av1::parser::FEATURE_SIGNED;
 use crate::codec::av1::parser::MAX_NUM_OPERATING_POINTS;
 use crate::codec::av1::parser::MAX_NUM_PLANES;
 use crate::codec::av1::parser::MAX_SEGMENTS;
+use crate::codec::av1::parser::MAX_TILE_AREA;
+use crate::codec::av1::parser::MAX_TILE_COLS;
+use crate::codec::av1::parser::MAX_TILE_ROWS;
+use crate::codec::av1::parser::MAX_TILE_WIDTH;
 use crate::codec::av1::parser::NUM_REF_FRAMES;
 use crate::codec::av1::parser::PRIMARY_REF_NONE;
 use crate::codec::av1::parser::REFS_PER_FRAME;
@@ -144,12 +149,24 @@ impl FrameHeaderLayout {
     }
 }
 
+/// Explicit per-delta update bitmasks for `loop_filter_params()` (AV1 5.9.11).
+///
+/// Bit `i` of `ref_deltas` (bits 0..8) sets `update_ref_delta` for reference `i`;
+/// bit `i` of `mode_deltas` (bits 0..2) sets `update_mode_delta` for mode `i`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopFilterDeltaUpdateMasks {
+    pub ref_deltas: u8,
+    pub mode_deltas: u8,
+}
+
 pub struct Synthesizer<'o, O: private::ObuStruct, W: Write> {
     writer: ObuWriter<W>,
     obu: &'o O,
     /// Where the frame header's synthesis put the syntax [`FrameHeaderLayout`] names, counted
     /// from the payload's first bit. Unused for the other OBUs.
     layout: FrameHeaderLayout,
+    /// Optional explicit update masks for `loop_filter_params()` deltas.
+    lf_delta_masks: Option<LoopFilterDeltaUpdateMasks>,
 }
 
 impl<'o, O, W> Synthesizer<'o, O, W>
@@ -158,7 +175,12 @@ where
     W: Write,
 {
     fn new(writer: W, obu: &'o O) -> Self {
-        Self { writer: ObuWriter::new(writer), obu, layout: FrameHeaderLayout::default() }
+        Self {
+            writer: ObuWriter::new(writer),
+            obu,
+            layout: FrameHeaderLayout::default(),
+            lf_delta_masks: None,
+        }
     }
 
     /// Where the next bit goes, counted from the synthesizer's first.
@@ -168,6 +190,9 @@ where
 
     fn f<T: Into<u32>>(&mut self, bits: usize, value: T) -> SynthesizerResult<()> {
         let value: u32 = value.into();
+        if bits > 32 || (bits < 32 && value >= (1u32 << bits)) {
+            return Err(SynthesizerError::InvalidSyntaxElementValue("f(n) overflow"));
+        }
         self.writer.write_f(bits, value)?;
         Ok(())
     }
@@ -184,19 +209,20 @@ where
     }
 
     fn su<T: Into<i32>>(&mut self, bits: usize, value: T) -> SynthesizerResult<()> {
+        let value: i32 = value.into();
+        if bits == 0 || bits > 31 {
+            return Err(SynthesizerError::InvalidSyntaxElementValue("su(n) width"));
+        }
+        let half = 1i32 << (bits - 1);
+        if value < -half || value >= half {
+            return Err(SynthesizerError::InvalidSyntaxElementValue("su(n) overflow"));
+        }
         self.writer.write_su(bits, value)?;
         Ok(())
     }
 
-    #[cfg(any(test, debug_assertions))]
     fn invalid_element_value(&mut self, element: &'static str) -> SynthesizerResult<()> {
         Err(SynthesizerError::InvalidSyntaxElementValue(element))
-    }
-
-    #[cfg(not(any(test, debug_assertions)))]
-    fn invalid_element_value(&mut self, element: &'static str) -> SynthesizerResult<()> {
-        log::error!("Invalid syntax element value: '{element}', expect corrupted bitstream");
-        Ok(())
     }
 
     /// Writes 5.3.2. OBU header syntax
@@ -233,6 +259,15 @@ where
         self.f(1, /* trailing_one_bit */ 1u32)?;
         while !self.writer.aligned() {
             self.f(1, /* trailing_zero_bit */ 0u32)?;
+        }
+
+        Ok(())
+    }
+
+    /// Writes AV1 5.3.5. Byte alignment syntax (zero bits up to the next byte boundary).
+    fn byte_alignment(&mut self) -> SynthesizerResult<()> {
+        while !self.writer.aligned() {
+            self.f(1, /* zero_bit */ 0u32)?;
         }
 
         Ok(())
@@ -300,11 +335,14 @@ where
         self.f(1, self.obu.reduced_still_picture_header)?;
 
         if self.obu.reduced_still_picture_header {
-            if self.obu.timing_info_present_flag {
-                self.invalid_element_value("reduced_still_picture_header")?
+            if !self.obu.still_picture {
+                self.invalid_element_value("still_picture")?;
             }
             if self.obu.timing_info_present_flag {
-                self.invalid_element_value("timing_info_present_flag")?
+                self.invalid_element_value("timing_info_present_flag")?;
+            }
+            if self.obu.decoder_model_info_present_flag {
+                self.invalid_element_value("decoder_model_info_present_flag")?;
             }
             if self.obu.initial_display_delay_present_flag {
                 self.invalid_element_value("initial_display_delay_present_flag")?
@@ -338,7 +376,7 @@ where
 
             self.f(1, self.obu.initial_display_delay_present_flag)?;
 
-            if self.obu.operating_points_cnt_minus_1 > MAX_NUM_OPERATING_POINTS as u32 {
+            if self.obu.operating_points_cnt_minus_1 as usize >= MAX_NUM_OPERATING_POINTS {
                 self.invalid_element_value("operating_points_cnt_minus_1")?;
             }
             self.f(5, self.obu.operating_points_cnt_minus_1)?;
@@ -407,6 +445,14 @@ where
         if self.obu.frame_id_numbers_present_flag {
             self.f(4, self.obu.delta_frame_id_length_minus_2)?;
             self.f(3, self.obu.additional_frame_id_length_minus_1)?;
+            let id_len = self
+                .obu
+                .additional_frame_id_length_minus_1
+                .checked_add(self.obu.delta_frame_id_length_minus_2)
+                .and_then(|v| v.checked_add(3));
+            if !matches!(id_len, Some(len) if len <= 16) {
+                self.invalid_element_value("frame_id_length")?;
+            }
         }
 
         self.f(1, self.obu.use_128x128_superblock)?;
@@ -718,14 +764,18 @@ where
             return Ok(layout);
         }
 
-        let mut buf = Vec::<u8>::new();
-        let mut buffered = Synthesizer::new(&mut buf, obu);
-        buffered.frame_header_obu(sequence)?;
-        buffered.trailing_bits()?;
-        let payload = buffered.layout;
-        drop(buffered);
-
-        let size = u32::try_from(buf.len())?;
+        let mut buf = [0u8; 512];
+        let (payload, size) = {
+            let mut cursor = Cursor::new(&mut buf[..]);
+            let mut buffered = Synthesizer::new(&mut cursor, obu);
+            buffered.frame_header_obu(sequence)?;
+            buffered.trailing_bits()?;
+            let payload = buffered.layout;
+            drop(buffered);
+            let len = usize::try_from(cursor.position())
+                .map_err(|_| SynthesizerError::InvalidSyntaxElementValue("obu_size"))?;
+            (payload, u32::try_from(len)?)
+        };
         if obu_size_bytes == 0 {
             s.obu_size(size)?;
         } else {
@@ -738,12 +788,140 @@ where
         let payload_start = s.position()?;
         drop(s);
 
-        writer.write_all(&buf)?;
+        writer.write_all(&buf[..size as usize])?;
 
         let mut layout = payload.located(payload_start);
         layout.obu_size_byte = obu_size_byte;
         layout.size_in_bits = payload_start + size * 8;
         Ok(layout)
+    }
+
+    /// Writes the byte-aligned uncompressed frame header payload (without OBU header, size, or
+    /// trailing 1-bit) into `writer`, as carried at the start of an `OBU_FRAME` (AV1 5.10).
+    pub fn synthesize_frame_header_aligned(
+        obu: &'o FrameHeaderObu,
+        sequence: &'o SequenceHeaderObu,
+        lf_delta_masks: Option<LoopFilterDeltaUpdateMasks>,
+        writer: W,
+    ) -> SynthesizerResult<usize> {
+        // AV1 6.8.1: if obu_type is OBU_FRAME, show_existing_frame must be 0.
+        if obu.show_existing_frame {
+            return Err(SynthesizerError::InvalidSyntaxElementValue("show_existing_frame"));
+        }
+        let mut s = Synthesizer::new(writer, obu);
+        s.lf_delta_masks = lf_delta_masks;
+        s.frame_header_obu(sequence)?;
+        s.byte_alignment()?;
+        let bits = s.position()?;
+        Ok((bits / 8) as usize)
+    }
+
+    /// Synthesizes a complete `OBU_FRAME` (AV1 5.10 + 5.11.1): OBU header, optional `obu_size`,
+    /// uncompressed frame header, zero byte alignment, and tile group, all into `writer` with
+    /// zero heap allocations.
+    pub fn synthesize_frame(
+        obu: &'o FrameHeaderObu,
+        sequence: &'o SequenceHeaderObu,
+        tiles: &[&[u8]],
+        writer: W,
+    ) -> SynthesizerResult<()> {
+        Self::synthesize_frame_with_masks(obu, sequence, None, tiles, writer)
+    }
+
+    /// [`Self::synthesize_frame`] with explicit `update_ref_delta` / `update_mode_delta` bitmasks
+    /// for `loop_filter_params()`.
+    pub fn synthesize_frame_with_masks(
+        obu: &'o FrameHeaderObu,
+        sequence: &'o SequenceHeaderObu,
+        lf_delta_masks: Option<LoopFilterDeltaUpdateMasks>,
+        tiles: &[&[u8]],
+        mut writer: W,
+    ) -> SynthesizerResult<()> {
+        if obu.obu_header.obu_type != ObuType::Frame {
+            return Err(SynthesizerError::InvalidSyntaxElementValue("obu_type"));
+        }
+        // AV1 6.8.1: if obu_type is OBU_FRAME, show_existing_frame must be 0.
+        if obu.show_existing_frame {
+            return Err(SynthesizerError::InvalidSyntaxElementValue("show_existing_frame"));
+        }
+
+        let mut hdr_buf = [0u8; 512];
+        let hdr_len = {
+            let mut cursor = Cursor::new(&mut hdr_buf[..]);
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame_header_aligned(
+                obu,
+                sequence,
+                lf_delta_masks,
+                &mut cursor,
+            )?
+        };
+
+        let num_tiles = usize::try_from(obu.tile_info.tile_cols)
+            .ok()
+            .and_then(|c| usize::try_from(obu.tile_info.tile_rows).ok().and_then(|r| c.checked_mul(r)))
+            .ok_or(SynthesizerError::InvalidSyntaxElementValue("tile_count"))?;
+        if num_tiles == 0 || tiles.len() != num_tiles {
+            return Err(SynthesizerError::InvalidSyntaxElementValue("tile_count"));
+        }
+
+        let tsb = if num_tiles > 1 {
+            let tsb = obu.tile_info.tile_size_bytes as usize;
+            if !(1..=4).contains(&tsb) {
+                return Err(SynthesizerError::InvalidSyntaxElementValue("tile_size_bytes"));
+            }
+            tsb
+        } else {
+            0
+        };
+        let max_tile_size_minus_1: u64 = if tsb > 0 { (1u64 << (8 * tsb)) - 1 } else { 0 };
+
+        let mut tile_group_len: usize = if num_tiles > 1 { 1 } else { 0 };
+        for (idx, tile) in tiles.iter().enumerate() {
+            if tile.is_empty() {
+                return Err(SynthesizerError::InvalidSyntaxElementValue("tile_size"));
+            }
+            if idx + 1 < num_tiles {
+                if ((tile.len() - 1) as u64) > max_tile_size_minus_1 {
+                    return Err(SynthesizerError::InvalidSyntaxElementValue("tile_size"));
+                }
+                tile_group_len = tile_group_len
+                    .checked_add(tsb)
+                    .ok_or(SynthesizerError::InvalidSyntaxElementValue("obu_size"))?;
+            }
+            tile_group_len = tile_group_len
+                .checked_add(tile.len())
+                .ok_or(SynthesizerError::InvalidSyntaxElementValue("obu_size"))?;
+        }
+
+        let total_payload = hdr_len
+            .checked_add(tile_group_len)
+            .ok_or(SynthesizerError::InvalidSyntaxElementValue("obu_size"))?;
+        let obu_size = u32::try_from(total_payload)?;
+
+        {
+            let mut s = Synthesizer::new(&mut writer, obu);
+            s.obu_header(&obu.obu_header)?;
+            if obu.obu_header.has_size_field {
+                s.obu_size(obu_size)?;
+            }
+        }
+
+        writer.write_all(&hdr_buf[..hdr_len])?;
+
+        if num_tiles > 1 {
+            // AV1 5.11.1 / 6.10.1: `tile_start_and_end_present_flag` must be 0 in OBU_FRAME,
+            // followed by 7 alignment zero bits -> one 0x00 byte.
+            writer.write_all(&[0u8])?;
+        }
+        for (idx, tile) in tiles.iter().enumerate() {
+            if idx + 1 < num_tiles {
+                let le = ((tile.len() - 1) as u32).to_le_bytes();
+                writer.write_all(&le[..tsb])?;
+            }
+            writer.write_all(tile)?;
+        }
+
+        Ok(())
     }
 
     /// Writes AV1 5.9.1. General frame header OBU syntax
@@ -755,15 +933,38 @@ where
     fn uncompressed_header(&mut self, sequence: &'o SequenceHeaderObu) -> SynthesizerResult<()> {
         const ALL_FRAMES: u32 = (1 << NUM_REF_FRAMES) - 1;
 
-        // idLen
-        let id_len = usize::try_from(
-            sequence.additional_frame_id_length_minus_1
-                + sequence.delta_frame_id_length_minus_2
-                + 3,
-        )?;
+        if sequence.num_planes != 1 && sequence.num_planes != 3 {
+            self.invalid_element_value("NumPlanes")?;
+        }
+
+        if sequence.enable_order_hint {
+            if !(1..=8).contains(&sequence.order_hint_bits) {
+                self.invalid_element_value("OrderHintBits")?;
+            }
+            if sequence.order_hint_bits != sequence.order_hint_bits_minus_1 + 1 {
+                self.invalid_element_value("order_hint_bits_minus_1")?;
+            }
+        } else if sequence.order_hint_bits != 0 {
+            self.invalid_element_value("OrderHintBits")?;
+        }
+
+        // idLen (AV1 5.5.1 / 6.4.1: <= 16 when frame_id_numbers_present_flag is 1).
+        let id_len = if sequence.frame_id_numbers_present_flag {
+            let len = sequence
+                .additional_frame_id_length_minus_1
+                .checked_add(sequence.delta_frame_id_length_minus_2)
+                .and_then(|v| v.checked_add(3))
+                .ok_or(SynthesizerError::InvalidSyntaxElementValue("frame_id_length"))?;
+            if len > 16 {
+                self.invalid_element_value("frame_id_length")?;
+            }
+            usize::try_from(len)?
+        } else {
+            0
+        };
 
         if sequence.reduced_still_picture_header {
-            if !self.obu.show_existing_frame {
+            if self.obu.show_existing_frame {
                 self.invalid_element_value("show_existing_frame")?;
             }
             if !matches!(self.obu.frame_type, FrameType::KeyFrame) {
@@ -772,7 +973,7 @@ where
             if !self.obu.show_frame {
                 self.invalid_element_value("show_frame")?;
             }
-            if !self.obu.showable_frame {
+            if self.obu.showable_frame {
                 self.invalid_element_value("showable_frame")?;
             }
             if !self.obu.frame_is_intra {
@@ -843,7 +1044,7 @@ where
                 self.invalid_element_value("force_integer_mv")?;
             }
         } else if self.obu.force_integer_mv != 0
-            && !(self.obu.frame_is_intra && self.obu.force_integer_mv != 1)
+            && !(self.obu.frame_is_intra && self.obu.force_integer_mv == 1)
         {
             self.invalid_element_value("force_integer_mv")?;
         }
@@ -866,12 +1067,10 @@ where
             self.f(1, self.obu.frame_size_override_flag)?;
         }
 
-        if sequence.order_hint_bits != 0 {
-            if sequence.order_hint_bits != sequence.order_hint_bits_minus_1 + 1 {
-                self.invalid_element_value("order_hint_bits_minus_1")?;
-            }
-
+        if sequence.enable_order_hint {
             self.f(sequence.order_hint_bits as usize, self.obu.order_hint)?;
+        } else if self.obu.order_hint != 0 {
+            self.invalid_element_value("order_hint")?;
         }
 
         if self.obu.frame_is_intra || self.obu.error_resilient_mode {
@@ -885,22 +1084,35 @@ where
         if sequence.decoder_model_info_present_flag {
             self.f(1, self.obu.buffer_removal_time_present_flag)?;
 
-            for op_num in 0..=sequence.operating_points_cnt_minus_1 {
-                let op = &sequence.operating_points[op_num as usize];
-                if op.decoder_model_present_for_this_op {
-                    let in_temporal_layer = (op.idc >> self.obu.obu_header.temporal_id) & 1 != 0;
-                    let in_spatial_layer =
-                        (op.idc >> (self.obu.obu_header.spatial_id + 8)) & 1 != 0;
+            if self.obu.buffer_removal_time_present_flag {
+                if sequence.operating_points_cnt_minus_1 as usize >= MAX_NUM_OPERATING_POINTS {
+                    self.invalid_element_value("operating_points_cnt_minus_1")?;
+                }
+                if sequence.decoder_model_info.buffer_removal_time_length_minus_1 >= 32 {
+                    self.invalid_element_value("buffer_removal_time_length_minus_1")?;
+                }
+                if self.obu.obu_header.temporal_id >= 8 || self.obu.obu_header.spatial_id >= 4 {
+                    self.invalid_element_value("obu_extension_header")?;
+                }
+                let n =
+                    usize::from(sequence.decoder_model_info.buffer_removal_time_length_minus_1) + 1;
 
-                    if op.idc == 0 || (in_temporal_layer && in_spatial_layer) {
-                        let n = usize::from(
-                            sequence.decoder_model_info.buffer_removal_time_length_minus_1 + 1,
-                        );
+                for op_num in 0..=sequence.operating_points_cnt_minus_1 as usize {
+                    let op = &sequence.operating_points[op_num];
+                    if op.decoder_model_present_for_this_op {
+                        let in_temporal_layer =
+                            (op.idc >> self.obu.obu_header.temporal_id) & 1 != 0;
+                        let in_spatial_layer =
+                            (op.idc >> (self.obu.obu_header.spatial_id + 8)) & 1 != 0;
 
-                        self.f(n, op.decoder_buffer_delay)?;
+                        if op.idc == 0 || (in_temporal_layer && in_spatial_layer) {
+                            self.f(n, self.obu.buffer_removal_time[op_num])?;
+                        }
                     }
                 }
             }
+        } else if self.obu.buffer_removal_time_present_flag {
+            self.invalid_element_value("buffer_removal_time_present_flag")?;
         }
 
         if matches!(self.obu.frame_type, FrameType::SwitchFrame)
@@ -930,8 +1142,19 @@ where
                 && self.obu.upscaled_width == self.obu.frame_width
             {
                 self.f(1, self.obu.allow_intrabc)?;
+            } else if self.obu.allow_intrabc {
+                self.invalid_element_value("allow_intrabc")?;
             }
         } else {
+            if self.obu.allow_intrabc {
+                self.invalid_element_value("allow_intrabc")?;
+            }
+            if sequence.frame_id_numbers_present_flag {
+                // FrameHeaderObu does not carry per-reference frame IDs or delta_frame_id_minus_1
+                // values required to synthesize inter-frame delta_frame_id_minus_1 (AV1 5.9.2).
+                return Err(SynthesizerError::Unsupported);
+            }
+
             if !sequence.enable_order_hint {
                 if self.obu.frame_refs_short_signaling {
                     self.invalid_element_value("frame_refs_short_signaling")?;
@@ -949,17 +1172,6 @@ where
                 if !self.obu.frame_refs_short_signaling {
                     self.f(3, ref_frame_idx)?;
                 }
-
-                if sequence.frame_id_numbers_present_flag {
-                    let n = usize::try_from(sequence.delta_frame_id_length_minus_2 + 2)?;
-
-                    let delta_frame_id_minus_1 = ((self.obu.current_frame_id - ref_frame_idx
-                        + (1 << id_len))
-                        % (1 << id_len))
-                        - 1;
-
-                    self.f(n, delta_frame_id_minus_1)?;
-                }
             }
 
             if self.obu.frame_size_override_flag && !self.obu.error_resilient_mode {
@@ -970,7 +1182,7 @@ where
             }
 
             if self.obu.force_integer_mv != 0 {
-                if !self.obu.allow_high_precision_mv {
+                if self.obu.allow_high_precision_mv {
                     self.invalid_element_value("allow_high_precision_mv")?;
                 }
             } else {
@@ -997,7 +1209,7 @@ where
             self.f(1, self.obu.disable_frame_end_update_cdf)?;
         }
 
-        self.tile_info()?;
+        self.tile_info(sequence)?;
         self.quantization_params(sequence)?;
         self.segmentation_params()?;
 
@@ -1019,7 +1231,7 @@ where
         self.lr_params(sequence)?;
         self.read_tx_mode()?;
         self.frame_reference_mode()?;
-        self.skip_mode_params()?;
+        self.skip_mode_params(sequence)?;
 
         if self.obu.frame_is_intra
             || self.obu.error_resilient_mode
@@ -1042,9 +1254,11 @@ where
 
     /// Writes AV1 5.9.31. Temporal point info syntax
     fn temporal_point_info(&mut self, sequence: &'o SequenceHeaderObu) -> SynthesizerResult<()> {
-        let n = usize::try_from(
-            sequence.decoder_model_info.frame_presentation_time_length_minus_1 + 1,
-        )?;
+        let len_minus_1 = sequence.decoder_model_info.frame_presentation_time_length_minus_1;
+        if len_minus_1 >= 32 {
+            self.invalid_element_value("frame_presentation_time_length_minus_1")?;
+        }
+        let n = usize::try_from(len_minus_1 + 1)?;
 
         self.f(n, self.obu.frame_presentation_time)?;
 
@@ -1053,21 +1267,45 @@ where
 
     /// Writes AV1 5.9.5. Frame size syntax
     fn frame_size(&mut self, sequence: &'o SequenceHeaderObu) -> SynthesizerResult<()> {
+        if self.obu.upscaled_width == 0 || self.obu.frame_width == 0 {
+            self.invalid_element_value("FrameWidth")?;
+        }
+        if self.obu.frame_height == 0 {
+            self.invalid_element_value("FrameHeight")?;
+        }
+        let max_width = u32::from(sequence.max_frame_width_minus_1) + 1;
+        let max_height = u32::from(sequence.max_frame_height_minus_1) + 1;
+
         if self.obu.frame_size_override_flag {
-            let n = sequence.frame_width_bits_minus_1 as usize + 1;
-            self.f(n, self.obu.frame_width - 1)?;
-            let n = sequence.frame_height_bits_minus_1 as usize + 1;
-            self.f(n, self.obu.frame_height - 1)?;
-        } else {
-            if self.obu.frame_width != sequence.max_frame_width_minus_1 as u32 + 1 {
-                self.invalid_element_value("FrameWidth")?;
+            // AV1 6.8.4: frame_width_minus_1 <= max_frame_width_minus_1 and
+            // frame_height_minus_1 <= max_frame_height_minus_1.
+            // AV1 5.9.5 / 5.9.8: the width signaled before superres_params() is UpscaledWidth.
+            if self.obu.upscaled_width > max_width {
+                self.invalid_element_value("UpscaledWidth")?;
             }
-            if self.obu.frame_height != sequence.max_frame_height_minus_1 as u32 + 1 {
+            if self.obu.frame_height > max_height {
                 self.invalid_element_value("FrameHeight")?;
             }
-
-            self.superres_params(sequence)?;
+            if sequence.frame_width_bits_minus_1 > 15 {
+                self.invalid_element_value("frame_width_bits_minus_1")?;
+            }
+            if sequence.frame_height_bits_minus_1 > 15 {
+                self.invalid_element_value("frame_height_bits_minus_1")?;
+            }
+            let n = usize::from(sequence.frame_width_bits_minus_1) + 1;
+            self.f(n, self.obu.upscaled_width - 1)?;
+            let n = usize::from(sequence.frame_height_bits_minus_1) + 1;
+            self.f(n, self.obu.frame_height - 1)?;
+        } else {
+            if self.obu.upscaled_width != max_width {
+                self.invalid_element_value("UpscaledWidth")?;
+            }
+            if self.obu.frame_height != max_height {
+                self.invalid_element_value("FrameHeight")?;
+            }
         }
+
+        self.superres_params(sequence)?;
 
         Ok(())
     }
@@ -1077,6 +1315,12 @@ where
         self.f(1, self.obu.render_and_frame_size_different)?;
 
         if self.obu.render_and_frame_size_different {
+            if self.obu.render_width == 0 {
+                self.invalid_element_value("RenderWidth")?;
+            }
+            if self.obu.render_height == 0 {
+                self.invalid_element_value("RenderHeight")?;
+            }
             self.f(16, self.obu.render_width - 1)?;
             self.f(16, self.obu.render_height - 1)?;
         } else {
@@ -1106,11 +1350,25 @@ where
         }
 
         if self.obu.use_superres {
+            const SUPERRES_DENOM_MAX: u32 =
+                SUPERRES_DENOM_MIN as u32 + ((1u32 << SUPERRES_DENOM_BITS) - 1);
+            if !(SUPERRES_DENOM_MIN as u32..=SUPERRES_DENOM_MAX).contains(&self.obu.superres_denom)
+            {
+                self.invalid_element_value("superres_denom")?;
+            }
             let coded_denom = self.obu.superres_denom - SUPERRES_DENOM_MIN as u32;
 
             self.f(SUPERRES_DENOM_BITS, coded_denom)?;
         } else if self.obu.superres_denom != SUPERRES_NUM as u32 {
             self.invalid_element_value("superres_denom")?;
+        }
+
+        // AV1 5.9.8: FrameWidth = (UpscaledWidth * SUPERRES_NUM + (SuperresDenom / 2)) / SuperresDenom.
+        let expected_frame_width = (u64::from(self.obu.upscaled_width) * SUPERRES_NUM as u64
+            + u64::from(self.obu.superres_denom / 2))
+            / u64::from(self.obu.superres_denom);
+        if u64::from(self.obu.frame_width) != expected_frame_width {
+            self.invalid_element_value("FrameWidth")?;
         }
 
         Ok(())
@@ -1132,53 +1390,96 @@ where
 
     /// Writes AV1 5.9.11. Loop filter params syntax
     fn loop_filter_params(&mut self, sequence: &'o SequenceHeaderObu) -> SynthesizerResult<()> {
+        let lf = &self.obu.loop_filter_params;
+        if let Some(masks) = self.lf_delta_masks {
+            if masks.mode_deltas >= 4 {
+                self.invalid_element_value("update_mode_delta")?;
+            }
+            let deltas_coded = !self.obu.coded_lossless
+                && !self.obu.allow_intrabc
+                && lf.loop_filter_delta_enabled
+                && lf.loop_filter_delta_update;
+            if !deltas_coded && (masks.ref_deltas != 0 || masks.mode_deltas != 0) {
+                self.invalid_element_value("loop_filter_delta_update")?;
+            }
+        }
+
+        if !lf.loop_filter_delta_enabled && lf.loop_filter_delta_update {
+            self.invalid_element_value("loop_filter_delta_update")?;
+        }
+
         if self.obu.coded_lossless || self.obu.allow_intrabc {
-            if !matches!(self.obu.loop_filter_params.loop_filter_level, [0, 0, _, _]) {
+            if lf.loop_filter_level != [0, 0, 0, 0] {
                 self.invalid_element_value("loop_filter_level")?;
             }
             // The deltas `setup_past_independence` leaves (7.20): INTRA_FRAME 1, GOLDEN_FRAME
             // and the ALTREFs -1.
-            if self.obu.loop_filter_params.loop_filter_ref_deltas != [1, 0, 0, 0, -1, 0, -1, -1] {
+            if lf.loop_filter_ref_deltas != [1, 0, 0, 0, -1, 0, -1, -1] {
                 self.invalid_element_value("loop_filter_ref_deltas")?;
             }
-            if self.obu.loop_filter_params.loop_filter_mode_deltas != [0, 0] {
+            if lf.loop_filter_mode_deltas != [0, 0] {
                 self.invalid_element_value("loop_filter_mode_deltas")?;
             }
             return Ok(());
         }
 
         self.layout.loop_filter_params = self.position()?;
-        self.f(6, self.obu.loop_filter_params.loop_filter_level[0])?;
-        self.f(6, self.obu.loop_filter_params.loop_filter_level[1])?;
-        // The chroma levels follow where either luma level is non-zero.
+        self.f(6, lf.loop_filter_level[0])?;
+        self.f(6, lf.loop_filter_level[1])?;
+        // The chroma levels follow where either luma level is non-zero and chroma planes exist.
         if sequence.num_planes > 1
-            && (self.obu.loop_filter_params.loop_filter_level[0] != 0
-                || self.obu.loop_filter_params.loop_filter_level[1] != 0)
+            && (lf.loop_filter_level[0] != 0 || lf.loop_filter_level[1] != 0)
         {
-            self.f(6, self.obu.loop_filter_params.loop_filter_level[2])?;
-            self.f(6, self.obu.loop_filter_params.loop_filter_level[3])?;
+            self.f(6, lf.loop_filter_level[2])?;
+            self.f(6, lf.loop_filter_level[3])?;
+        } else if lf.loop_filter_level[2] != 0 || lf.loop_filter_level[3] != 0 {
+            self.invalid_element_value("loop_filter_level")?;
         }
 
-        self.f(3, self.obu.loop_filter_params.loop_filter_sharpness)?;
-        self.f(1, self.obu.loop_filter_params.loop_filter_delta_enabled)?;
-        if self.obu.loop_filter_params.loop_filter_delta_enabled {
-            self.f(1, self.obu.loop_filter_params.loop_filter_delta_update)?;
-            if self.obu.loop_filter_params.loop_filter_delta_update {
+        self.f(3, lf.loop_filter_sharpness)?;
+        self.f(1, lf.loop_filter_delta_enabled)?;
+        if lf.loop_filter_delta_enabled {
+            self.f(1, lf.loop_filter_delta_update)?;
+            if lf.loop_filter_delta_update {
+                const DEFAULT_REF_DELTAS: [i8; TOTAL_REFS_PER_FRAME] =
+                    [1, 0, 0, 0, -1, 0, -1, -1];
+                const DEFAULT_MODE_DELTAS: [i8; 2] = [0, 0];
+
+                let (ref_mask, mode_mask) = match self.lf_delta_masks {
+                    Some(masks) => (masks.ref_deltas, masks.mode_deltas),
+                    None if self.obu.primary_ref_frame == PRIMARY_REF_NONE => {
+                        let mut rm = 0u8;
+                        for i in 0..TOTAL_REFS_PER_FRAME {
+                            if lf.loop_filter_ref_deltas[i] != DEFAULT_REF_DELTAS[i] {
+                                rm |= 1 << i;
+                            }
+                        }
+                        let mut mm = 0u8;
+                        for i in 0..2 {
+                            if lf.loop_filter_mode_deltas[i] != DEFAULT_MODE_DELTAS[i] {
+                                mm |= 1 << i;
+                            }
+                        }
+                        (rm, mm)
+                    }
+                    None => (0xff, 0x03),
+                };
+
+                // AV1 5.9.11: `update_ref_delta` bit precedes each delta.
                 for i in 0..TOTAL_REFS_PER_FRAME {
-                    // NOTE: Currently we have no way of checking if the value changed between
-                    // frames, always update the value to make sure the decoder will recreate
-                    // the same state.
-                    const UPDATE_REF_DELTA: bool = true;
-                    if UPDATE_REF_DELTA {
-                        self.su(1 + 6, self.obu.loop_filter_params.loop_filter_ref_deltas[i])?;
+                    let update_ref_delta = (ref_mask >> i) & 1 != 0;
+                    self.f(1, update_ref_delta)?;
+                    if update_ref_delta {
+                        self.su(1 + 6, lf.loop_filter_ref_deltas[i])?;
                     }
                 }
 
+                // AV1 5.9.11: `update_mode_delta` bit precedes each delta.
                 for i in 0..2 {
-                    // NOTE: Same as above
-                    const UPDATE_MODE_DELTA: bool = true;
-                    if UPDATE_MODE_DELTA {
-                        self.su(1 + 6, self.obu.loop_filter_params.loop_filter_mode_deltas[i])?;
+                    let update_mode_delta = (mode_mask >> i) & 1 != 0;
+                    self.f(1, update_mode_delta)?;
+                    if update_mode_delta {
+                        self.su(1 + 6, lf.loop_filter_mode_deltas[i])?;
                     }
                 }
             }
@@ -1206,10 +1507,15 @@ where
                 self.read_delta_q(self.obu.quantization_params.delta_q_v_dc)?;
                 self.read_delta_q(self.obu.quantization_params.delta_q_v_ac)?;
             } else {
-                if self.obu.quantization_params.delta_q_v_dc != 0 {
+                // AV1 5.9.12: when `diff_uv_delta` is 0, V deltas inherit U deltas.
+                if self.obu.quantization_params.delta_q_v_dc
+                    != self.obu.quantization_params.delta_q_u_dc
+                {
                     self.invalid_element_value("delta_q_v_dc")?;
                 }
-                if self.obu.quantization_params.delta_q_v_ac != 0 {
+                if self.obu.quantization_params.delta_q_v_ac
+                    != self.obu.quantization_params.delta_q_u_ac
+                {
                     self.invalid_element_value("delta_q_v_ac")?;
                 }
             }
@@ -1274,8 +1580,10 @@ where
                 self.f(1, self.obu.segmentation_params.segmentation_update_map)?;
                 if self.obu.segmentation_params.segmentation_update_map {
                     self.f(1, self.obu.segmentation_params.segmentation_temporal_update)?;
+                } else if self.obu.segmentation_params.segmentation_temporal_update {
+                    self.invalid_element_value("segmentation_temporal_update")?;
                 }
-                self.f(1, self.obu.segmentation_params.segmentation_temporal_update)?;
+                self.f(1, self.obu.segmentation_params.segmentation_update_data)?;
             }
 
             if self.obu.segmentation_params.segmentation_update_data {
@@ -1291,23 +1599,20 @@ where
 
                             let value = i32::from(self.obu.segmentation_params.feature_data[i][j]);
                             if signed {
-                                let clipped_value = clip3(-limit, limit, value);
-                                self.su(bits_to_read + 1, clipped_value)?;
+                                if value < -limit || value > limit {
+                                    self.invalid_element_value("feature_data")?;
+                                }
+                                self.su(bits_to_read + 1, value)?;
                             } else {
-                                let clipped_value = clip3(0, limit, value);
-                                self.f(bits_to_read, u32::try_from(clipped_value)?)?;
+                                if value < 0 || value > limit {
+                                    self.invalid_element_value("feature_data")?;
+                                }
+                                if bits_to_read > 0 {
+                                    self.f(bits_to_read, u32::try_from(value)?)?;
+                                }
                             }
                         }
                     }
-                }
-            } else {
-                if self.obu.segmentation_params.feature_enabled
-                    != [[false; SEG_LVL_MAX]; MAX_SEGMENTS]
-                {
-                    self.invalid_element_value("feature_enabled")?;
-                }
-                if self.obu.segmentation_params.feature_data != [[0; SEG_LVL_MAX]; MAX_SEGMENTS] {
-                    self.invalid_element_value("feature_data")?;
                 }
             }
         }
@@ -1316,29 +1621,89 @@ where
     }
 
     /// Writes AV1 5.9.15. Tile info syntax
-    fn tile_info(&mut self) -> SynthesizerResult<()> {
-        // From AV1 5.9.9. Compute image size function
-        self.f(1, self.obu.tile_info.uniform_tile_spacing_flag)?;
-        if self.obu.tile_info.uniform_tile_spacing_flag {
-            if self.obu.tile_info.tile_cols != 1
-                && self.obu.tile_info.tile_cols_log2 != 0
-                && self.obu.tile_info.tile_rows != 1
-                && self.obu.tile_info.tile_rows_log2 != 0
-            {
-                // TODO: Allow more then single tile
-                log::error!("Only 1x1 tiles frame is currently supported");
-                return Err(SynthesizerError::Unsupported);
-            }
-
-            const INCREMENT_TILE_COLS_LOG2: u32 = 0;
-            const INCREMENT_TILE_ROWS_LOG2: u32 = 0;
-
-            self.f(1, INCREMENT_TILE_COLS_LOG2)?;
-            self.f(1, INCREMENT_TILE_ROWS_LOG2)?;
-        } else {
-            // TODO
-            log::error!("Only uniformly sized tiles are currently supported");
+    fn tile_info(&mut self, sequence: &'o SequenceHeaderObu) -> SynthesizerResult<()> {
+        let ti = &self.obu.tile_info;
+        if !ti.uniform_tile_spacing_flag {
             return Err(SynthesizerError::Unsupported);
+        }
+
+        let mi_cols = 2 * ((self.obu.frame_width + 7) >> 3);
+        let mi_rows = 2 * ((self.obu.frame_height + 7) >> 3);
+        let sb_cols = if sequence.use_128x128_superblock {
+            (mi_cols + 31) >> 5
+        } else {
+            (mi_cols + 15) >> 4
+        };
+        let sb_rows = if sequence.use_128x128_superblock {
+            (mi_rows + 31) >> 5
+        } else {
+            (mi_rows + 15) >> 4
+        };
+        let sb_shift = if sequence.use_128x128_superblock { 5 } else { 4 };
+        let sb_size = sb_shift + 2;
+
+        let max_tile_width_sb = MAX_TILE_WIDTH >> sb_size;
+        let max_tile_area_sb = MAX_TILE_AREA >> (2 * sb_size);
+
+        let min_log2_tile_cols = helpers::tile_log2(max_tile_width_sb, sb_cols);
+        let max_log2_tile_cols =
+            helpers::tile_log2(1, std::cmp::min(sb_cols, MAX_TILE_COLS as u32));
+        let max_log2_tile_rows =
+            helpers::tile_log2(1, std::cmp::min(sb_rows, MAX_TILE_ROWS as u32));
+        let min_log2_tiles = std::cmp::max(
+            min_log2_tile_cols,
+            helpers::tile_log2(max_tile_area_sb, sb_rows * sb_cols),
+        );
+
+        let cols_log2 = ti.tile_cols_log2;
+        if cols_log2 < min_log2_tile_cols || cols_log2 > max_log2_tile_cols {
+            self.invalid_element_value("tile_cols_log2")?;
+        }
+        let tile_width_sb = (sb_cols + (1 << cols_log2) - 1) >> cols_log2;
+        let expected_tile_cols = sb_cols.div_ceil(tile_width_sb);
+        if ti.tile_cols != expected_tile_cols {
+            self.invalid_element_value("tile_cols")?;
+        }
+
+        let min_log2_tile_rows = min_log2_tiles.saturating_sub(cols_log2);
+        let rows_log2 = ti.tile_rows_log2;
+        if rows_log2 < min_log2_tile_rows || rows_log2 > max_log2_tile_rows {
+            self.invalid_element_value("tile_rows_log2")?;
+        }
+        let tile_height_sb = (sb_rows + (1 << rows_log2) - 1) >> rows_log2;
+        let expected_tile_rows = sb_rows.div_ceil(tile_height_sb);
+        if ti.tile_rows != expected_tile_rows {
+            self.invalid_element_value("tile_rows")?;
+        }
+
+        self.f(1, /* uniform_tile_spacing_flag */ true)?;
+
+        for _ in min_log2_tile_cols..cols_log2 {
+            self.f(1, true)?;
+        }
+        if cols_log2 < max_log2_tile_cols {
+            self.f(1, false)?;
+        }
+
+        for _ in min_log2_tile_rows..rows_log2 {
+            self.f(1, true)?;
+        }
+        if rows_log2 < max_log2_tile_rows {
+            self.f(1, false)?;
+        }
+
+        if cols_log2 > 0 || rows_log2 > 0 {
+            let num_tiles = ti.tile_cols * ti.tile_rows;
+            if ti.context_update_tile_id >= num_tiles {
+                self.invalid_element_value("context_update_tile_id")?;
+            }
+            if !(1..=4).contains(&ti.tile_size_bytes) {
+                self.invalid_element_value("tile_size_bytes")?;
+            }
+            self.f((cols_log2 + rows_log2) as usize, ti.context_update_tile_id)?;
+            self.f(2, ti.tile_size_bytes - 1)?;
+        } else if ti.context_update_tile_id != 0 {
+            self.invalid_element_value("context_update_tile_id")?;
         }
 
         Ok(())
@@ -1347,6 +1712,9 @@ where
     /// Writes AV1 5.9.17. Quantizer index delta parameters syntax
     fn delta_q_params(&mut self) -> SynthesizerResult<()> {
         if self.obu.quantization_params.base_q_idx > 0 {
+            if self.obu.coded_lossless && self.obu.quantization_params.delta_q_present {
+                self.invalid_element_value("delta_q_present")?;
+            }
             self.f(1, self.obu.quantization_params.delta_q_present)?;
 
             if self.obu.quantization_params.delta_q_present {
@@ -1362,7 +1730,7 @@ where
     /// Writes AV1 5.9.18. Loop filter delta parameters syntax
     fn delta_lf_params(&mut self) -> SynthesizerResult<()> {
         if self.obu.quantization_params.delta_q_present {
-            if self.obu.allow_intrabc {
+            if !self.obu.allow_intrabc {
                 self.f(1, self.obu.loop_filter_params.delta_lf_present)?;
 
                 if self.obu.loop_filter_params.delta_lf_present {
@@ -1372,6 +1740,8 @@ where
             } else if self.obu.loop_filter_params.delta_lf_present {
                 self.invalid_element_value("delta_lf_present")?;
             }
+        } else if self.obu.loop_filter_params.delta_lf_present {
+            self.invalid_element_value("delta_lf_present")?;
         }
 
         Ok(())
@@ -1407,6 +1777,13 @@ where
             return Ok(());
         }
 
+        if !(3..=6).contains(&self.obu.cdef_params.cdef_damping) {
+            self.invalid_element_value("cdef_damping")?;
+        }
+        if self.obu.cdef_params.cdef_bits > 3 {
+            self.invalid_element_value("cdef_bits")?;
+        }
+
         let start = self.position()?;
         self.f(2, self.obu.cdef_params.cdef_damping - 3)?;
         self.f(2, self.obu.cdef_params.cdef_bits)?;
@@ -1414,21 +1791,28 @@ where
         for i in 0..(1 << self.obu.cdef_params.cdef_bits) {
             self.f(4, self.obu.cdef_params.cdef_y_pri_strength[i])?;
 
-            let mut cdef_y_sec_strength = self.obu.cdef_params.cdef_y_sec_strength[i];
-            if cdef_y_sec_strength == 4 {
-                cdef_y_sec_strength -= 1;
-            }
-
+            // AV1 5.9.19: decoded secondary strengths are strictly {0, 1, 2, 4} (wire 3 -> 4).
+            let cdef_y_sec_strength = match self.obu.cdef_params.cdef_y_sec_strength[i] {
+                v @ (0 | 1 | 2) => v,
+                4 => 3,
+                _ => {
+                    return Err(SynthesizerError::InvalidSyntaxElementValue("cdef_y_sec_strength"));
+                }
+            };
             self.f(2, cdef_y_sec_strength)?;
 
             if sequence.num_planes > 1 {
                 self.f(4, self.obu.cdef_params.cdef_uv_pri_strength[i])?;
 
-                let mut cdef_uv_sec_strength = self.obu.cdef_params.cdef_uv_sec_strength[i];
-                if cdef_uv_sec_strength == 4 {
-                    cdef_uv_sec_strength -= 1;
-                }
-
+                let cdef_uv_sec_strength = match self.obu.cdef_params.cdef_uv_sec_strength[i] {
+                    v @ (0 | 1 | 2) => v,
+                    4 => 3,
+                    _ => {
+                        return Err(SynthesizerError::InvalidSyntaxElementValue(
+                            "cdef_uv_sec_strength",
+                        ));
+                    }
+                };
                 self.f(2, cdef_uv_sec_strength)?;
             }
         }
@@ -1440,6 +1824,10 @@ where
 
     /// Writes AV1 5.9.20. Loop restoration params syntax
     fn lr_params(&mut self, sequence: &'o SequenceHeaderObu) -> SynthesizerResult<()> {
+        if sequence.num_planes != 1 && sequence.num_planes != 3 {
+            self.invalid_element_value("NumPlanes")?;
+        }
+
         if self.obu.all_lossless || self.obu.allow_intrabc || !sequence.enable_restoration {
             if self.obu.loop_restoration_params.frame_restoration_type
                 != [FrameRestorationType::None; MAX_NUM_PLANES]
@@ -1456,9 +1844,16 @@ where
 
         let mut uses_lr = false;
         let mut uses_chroma_lr = false;
-        for i in 0..MAX_NUM_PLANES {
+        for i in 0..sequence.num_planes as usize {
             let lr_type = self.obu.loop_restoration_params.frame_restoration_type[i];
-            self.f(2, lr_type as u32)?;
+            // AV1 5.9.20: Remap_Lr_Type = [NONE, SWITCHABLE, WIENER, SGRPROJ].
+            let wire_lr_type: u32 = match lr_type {
+                FrameRestorationType::None => 0,
+                FrameRestorationType::Switchable => 1,
+                FrameRestorationType::Wiener => 2,
+                FrameRestorationType::Sgrproj => 3,
+            };
+            self.f(2, wire_lr_type)?;
 
             if lr_type != FrameRestorationType::None {
                 uses_lr = true;
@@ -1477,6 +1872,9 @@ where
         }
 
         if uses_lr {
+            if self.obu.loop_restoration_params.lr_unit_shift > 2 {
+                self.invalid_element_value("lr_unit_shift")?;
+            }
             if sequence.use_128x128_superblock {
                 if self.obu.loop_restoration_params.lr_unit_shift == 0 {
                     self.invalid_element_value("lr_unit_shift")?;
@@ -1484,8 +1882,8 @@ where
 
                 self.f(1, self.obu.loop_restoration_params.lr_unit_shift - 1)?;
             } else {
-                self.f(1, self.obu.loop_restoration_params.lr_unit_shift)?;
-                if self.obu.loop_restoration_params.lr_unit_shift != 0 {
+                self.f(1, self.obu.loop_restoration_params.lr_unit_shift > 0)?;
+                if self.obu.loop_restoration_params.lr_unit_shift > 0 {
                     self.f(1, self.obu.loop_restoration_params.lr_unit_shift > 1)?;
                 }
             }
@@ -1522,9 +1920,121 @@ where
         Ok(())
     }
 
-    /// Writes AV1 5.9.22. Skip mode params syntax
-    fn skip_mode_params(&mut self) -> SynthesizerResult<()> {
-        // TODO: Implement if needed
+    /// Writes AV1 5.9.22. Skip mode params syntax.
+    ///
+    /// Precondition: for inter frames with `reference_select` and `sequence.enable_order_hint`
+    /// enabled, the caller must populate `obu.order_hints[1..=7]` (`Last..=AltRef`) with each
+    /// referenced frame's order hint (`RefOrderHint[ref_frame_idx[i]]`), matching AV1 5.9.2's
+    /// `OrderHints[]` table. When `error_resilient_mode` is also set and
+    /// `!frame_refs_short_signaling`, `order_hints[1..=7]` is cross-checked against the signaled
+    /// `ref_order_hint[ref_frame_idx[i]]` so the synthesizer and decoder cannot desync by 1 bit.
+    fn skip_mode_params(&mut self, sequence: &'o SequenceHeaderObu) -> SynthesizerResult<()> {
+        if !self.obu.frame_is_intra
+            && self.obu.error_resilient_mode
+            && sequence.enable_order_hint
+            && !self.obu.frame_refs_short_signaling
+        {
+            for i in 0..REFS_PER_FRAME {
+                let slot = usize::from(self.obu.ref_frame_idx[i]);
+                if slot >= NUM_REF_FRAMES {
+                    self.invalid_element_value("ref_frame_idx")?;
+                }
+                if self.obu.order_hints[ReferenceFrameType::Last as usize + i]
+                    != self.obu.ref_order_hint[slot]
+                {
+                    self.invalid_element_value("order_hints")?;
+                }
+            }
+        }
+
+        let skip_mode_allowed = if self.obu.frame_is_intra
+            || !self.obu.reference_select
+            || !sequence.enable_order_hint
+        {
+            false
+        } else {
+            let order_hint_limit = 1u32 << sequence.order_hint_bits;
+            let mut forward_idx: i32 = -1;
+            let mut backward_idx: i32 = -1;
+            let mut forward_hint: i32 = 0;
+            let mut backward_hint: i32 = 0;
+            let cur_hint = i32::try_from(self.obu.order_hint)?;
+
+            for i in 0..REFS_PER_FRAME {
+                let raw_hint = self.obu.order_hints[ReferenceFrameType::Last as usize + i];
+                if raw_hint >= order_hint_limit {
+                    self.invalid_element_value("order_hints")?;
+                }
+                let ref_hint = i32::try_from(raw_hint)?;
+                let dist = helpers::get_relative_dist(
+                    sequence.enable_order_hint,
+                    sequence.order_hint_bits,
+                    ref_hint,
+                    cur_hint,
+                );
+                if dist < 0
+                    && (forward_idx < 0
+                        || helpers::get_relative_dist(
+                            sequence.enable_order_hint,
+                            sequence.order_hint_bits,
+                            ref_hint,
+                            forward_hint,
+                        ) > 0)
+                {
+                    forward_idx = i as i32;
+                    forward_hint = ref_hint;
+                } else if dist > 0
+                    && (backward_idx < 0
+                        || helpers::get_relative_dist(
+                            sequence.enable_order_hint,
+                            sequence.order_hint_bits,
+                            ref_hint,
+                            backward_hint,
+                        ) < 0)
+                {
+                    backward_idx = i as i32;
+                    backward_hint = ref_hint;
+                }
+            }
+
+            if forward_idx < 0 {
+                false
+            } else if backward_idx >= 0 {
+                true
+            } else {
+                let mut second_forward_idx: i32 = -1;
+                let mut second_forward_hint: i32 = 0;
+                for i in 0..REFS_PER_FRAME {
+                    let ref_hint =
+                        i32::try_from(self.obu.order_hints[ReferenceFrameType::Last as usize + i])?;
+                    if helpers::get_relative_dist(
+                        sequence.enable_order_hint,
+                        sequence.order_hint_bits,
+                        ref_hint,
+                        forward_hint,
+                    ) < 0
+                        && (second_forward_idx < 0
+                            || helpers::get_relative_dist(
+                                sequence.enable_order_hint,
+                                sequence.order_hint_bits,
+                                ref_hint,
+                                second_forward_hint,
+                            ) > 0)
+                    {
+                        second_forward_idx = i as i32;
+                        second_forward_hint = ref_hint;
+                    }
+                }
+                second_forward_idx >= 0
+            }
+        };
+
+        if skip_mode_allowed {
+            self.f(1, self.obu.skip_mode_present)?;
+        } else if self.obu.skip_mode_present {
+            self.invalid_element_value("skip_mode_present")?;
+        }
+
         Ok(())
     }
 
@@ -1628,6 +2138,7 @@ mod tests {
     use crate::codec::av1::parser::CdefParams;
     use crate::codec::av1::parser::ChromaSamplePosition;
     use crate::codec::av1::parser::ColorConfig;
+    use crate::codec::av1::parser::QuantizationParams;
     use crate::codec::av1::parser::TileInfo;
     use crate::codec::av1::parser::MAX_TILE_COLS;
     use crate::codec::av1::parser::MAX_TILE_ROWS;
@@ -1888,5 +2399,1168 @@ mod tests {
             out.write_all(&buf).unwrap();
             out.flush().unwrap();
         }
+    }
+
+    fn base_seq(w: u32, h: u32) -> SequenceHeaderObu {
+        SequenceHeaderObu {
+            obu_header: ObuHeader {
+                obu_type: ObuType::SequenceHeader,
+                extension_flag: false,
+                has_size_field: true,
+                temporal_id: 0,
+                spatial_id: 0,
+            },
+            seq_profile: Profile::Profile0,
+            frame_width_bits_minus_1: 15,
+            frame_height_bits_minus_1: 15,
+            max_frame_width_minus_1: (w - 1) as u16,
+            max_frame_height_minus_1: (h - 1) as u16,
+            seq_force_integer_mv: SELECT_INTEGER_MV as u32,
+            enable_order_hint: true,
+            order_hint_bits: 8,
+            order_hint_bits_minus_1: 7,
+            enable_cdef: true,
+            enable_restoration: true,
+            num_planes: 3,
+            color_config: ColorConfig {
+                subsampling_x: true,
+                subsampling_y: true,
+                separate_uv_delta_q: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn base_key_frame(w: u32, h: u32, obu_type: ObuType) -> FrameHeaderObu {
+        FrameHeaderObu {
+            obu_header: ObuHeader {
+                obu_type,
+                extension_flag: false,
+                has_size_field: true,
+                temporal_id: 0,
+                spatial_id: 0,
+            },
+            frame_type: FrameType::KeyFrame,
+            frame_is_intra: true,
+            show_frame: true,
+            showable_frame: false,
+            error_resilient_mode: true,
+            force_integer_mv: 1,
+            primary_ref_frame: PRIMARY_REF_NONE,
+            refresh_frame_flags: 0xff,
+            tx_mode_select: 1,
+            tx_mode: TxMode::Select,
+            tile_info: TileInfo {
+                uniform_tile_spacing_flag: true,
+                tile_cols: 1,
+                tile_rows: 1,
+                tile_cols_log2: 0,
+                tile_rows_log2: 0,
+                ..Default::default()
+            },
+            quantization_params: QuantizationParams {
+                base_q_idx: 100,
+                ..Default::default()
+            },
+            cdef_params: CdefParams { cdef_damping: 3, ..Default::default() },
+            superres_denom: SUPERRES_NUM as u32,
+            upscaled_width: w,
+            frame_width: w,
+            frame_height: h,
+            render_width: w,
+            render_height: h,
+            ..Default::default()
+        }
+    }
+
+    fn parse_seq_and_frame_hdr(
+        seq: &SequenceHeaderObu,
+        frame: &FrameHeaderObu,
+    ) -> FrameHeaderObu {
+        use crate::codec::av1::parser::ObuAction;
+        use crate::codec::av1::parser::ParsedObu;
+        use crate::codec::av1::parser::Parser;
+
+        let mut seq_bytes = Vec::new();
+        Synthesizer::<SequenceHeaderObu, _>::synthesize(seq, &mut seq_bytes).unwrap();
+        let mut frame_bytes = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize(frame, seq, &mut frame_bytes).unwrap();
+
+        let mut parser = Parser::default();
+        let ObuAction::Process(sobu) = parser.read_obu(&seq_bytes).unwrap() else { panic!() };
+        parser.parse_obu(sobu).unwrap();
+        let ObuAction::Process(fobu) = parser.read_obu(&frame_bytes).unwrap() else { panic!() };
+        assert_eq!(fobu.bytes_used, frame_bytes.len());
+        match parser.parse_obu(fobu).unwrap() {
+            ParsedObu::FrameHeader(fh) => fh,
+            _ => panic!("expected FrameHeader"),
+        }
+    }
+
+    #[test]
+    fn f9_overflow_and_invalid_values_always_return_err() {
+        let seq = base_seq(512, 512);
+        let mut frame = base_key_frame(512, 512, ObuType::FrameHeader);
+        frame.loop_filter_params.loop_filter_level[0] = 64; // > 6 bits
+        let mut buf = Vec::new();
+        assert!(Synthesizer::<FrameHeaderObu, _>::synthesize(&frame, &seq, &mut buf).is_err());
+
+        let mut frame2 = base_key_frame(512, 512, ObuType::FrameHeader);
+        frame2.quantization_params.delta_q_y_dc = 64; // > su(7) max (63)
+        buf.clear();
+        assert!(Synthesizer::<FrameHeaderObu, _>::synthesize(&frame2, &seq, &mut buf).is_err());
+
+        let mut frame3 = base_key_frame(512, 512, ObuType::FrameHeader);
+        frame3.cdef_params.cdef_damping = 2; // < 3
+        buf.clear();
+        assert!(Synthesizer::<FrameHeaderObu, _>::synthesize(&frame3, &seq, &mut buf).is_err());
+    }
+
+    #[test]
+    fn f9_obu_frame_and_uniform_tile_grids() {
+        use crate::codec::av1::parser::ObuAction;
+        use crate::codec::av1::parser::ParsedObu;
+        use crate::codec::av1::parser::Parser;
+
+        // Test 64x64 (1x1 no increment bits), 3840x2160 (2x1), 4096x4096 (1x2),
+        // 7680x4320 (2x2), and 8192x8192 (2x4 mandatory 8K grid).
+        let grids: &[(u32, u32, u32, u32, u32, u32, u32)] = &[
+            (64, 64, 0, 0, 1, 1, 0),
+            (1920, 1080, 0, 0, 1, 1, 0),
+            (3840, 2160, 1, 0, 2, 1, 1),
+            (4096, 4096, 0, 1, 1, 2, 1),
+            (7680, 4320, 1, 1, 2, 2, 3),
+            (8192, 8192, 1, 2, 2, 4, 5),
+        ];
+
+        for &(w, h, cols_log2, rows_log2, cols, rows, ctx_id) in grids {
+            let seq = base_seq(w, h);
+            let mut frame = base_key_frame(w, h, ObuType::Frame);
+            frame.tile_info = TileInfo {
+                uniform_tile_spacing_flag: true,
+                tile_cols_log2: cols_log2,
+                tile_rows_log2: rows_log2,
+                tile_cols: cols,
+                tile_rows: rows,
+                context_update_tile_id: ctx_id,
+                tile_size_bytes: if cols_log2 > 0 || rows_log2 > 0 { 4 } else { 0 },
+                ..Default::default()
+            };
+
+            let num_tiles = (cols * rows) as usize;
+            let payloads: Vec<Vec<u8>> =
+                (0..num_tiles).map(|i| vec![0xA0 + i as u8; 4 + i]).collect();
+            let tile_refs: Vec<&[u8]> = payloads.iter().map(|v| v.as_slice()).collect();
+
+            let mut seq_bytes = Vec::new();
+            Synthesizer::<SequenceHeaderObu, _>::synthesize(&seq, &mut seq_bytes).unwrap();
+            let mut frame_bytes = Vec::new();
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame(
+                &frame,
+                &seq,
+                &tile_refs,
+                &mut frame_bytes,
+            )
+            .unwrap();
+
+            let mut parser = Parser::default();
+            let ObuAction::Process(sobu) = parser.read_obu(&seq_bytes).unwrap() else { panic!() };
+            parser.parse_obu(sobu).unwrap();
+            let ObuAction::Process(fobu) = parser.read_obu(&frame_bytes).unwrap() else { panic!() };
+            assert_eq!(fobu.bytes_used, frame_bytes.len());
+            let ParsedObu::Frame(parsed) = parser.parse_obu(fobu).unwrap() else { panic!() };
+            assert_eq!(parsed.header.tile_info.tile_cols, cols);
+            assert_eq!(parsed.header.tile_info.tile_rows, rows);
+            assert_eq!(parsed.header.tile_info.tile_cols_log2, cols_log2);
+            assert_eq!(parsed.header.tile_info.tile_rows_log2, rows_log2);
+            assert_eq!(parsed.header.tile_info.context_update_tile_id, ctx_id);
+            assert_eq!(parsed.tile_group.tiles.len(), num_tiles);
+            let tg = parsed.tile_group.obu.as_ref();
+            for (i, t) in parsed.tile_group.tiles.iter().enumerate() {
+                let start = t.tile_offset as usize;
+                let end = start + t.tile_size as usize;
+                assert_eq!(&tg[start..end], payloads[i].as_slice());
+            }
+        }
+
+        // Guard rejects mismatched N x 1 grid where tile_cols != expected.
+        let seq = base_seq(1920, 1080);
+        let mut bad = base_key_frame(1920, 1080, ObuType::FrameHeader);
+        bad.tile_info = TileInfo {
+            uniform_tile_spacing_flag: true,
+            tile_cols_log2: 1,
+            tile_rows_log2: 0,
+            tile_cols: 1, // wrong: log2=1 gives 2 cols
+            tile_rows: 1,
+            tile_size_bytes: 4,
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        assert!(Synthesizer::<FrameHeaderObu, _>::synthesize(&bad, &seq, &mut buf).is_err());
+    }
+
+    #[test]
+    fn f9_loop_filter_delta_update_bits() {
+        let seq = base_seq(512, 512);
+        let mut frame = base_key_frame(512, 512, ObuType::FrameHeader);
+        frame.loop_filter_params.loop_filter_level = [10, 12, 8, 8];
+        frame.loop_filter_params.loop_filter_delta_enabled = true;
+        frame.loop_filter_params.loop_filter_delta_update = true;
+        frame.loop_filter_params.loop_filter_ref_deltas = [2, 0, -3, 0, -1, 4, -1, -1];
+        frame.loop_filter_params.loop_filter_mode_deltas = [0, -2];
+
+        let parsed = parse_seq_and_frame_hdr(&seq, &frame);
+        assert_eq!(
+            parsed.loop_filter_params.loop_filter_ref_deltas,
+            [2, 0, -3, 0, -1, 4, -1, -1]
+        );
+        assert_eq!(parsed.loop_filter_params.loop_filter_mode_deltas, [0, -2]);
+    }
+
+    #[test]
+    fn f9_diff_uv_delta_zero_accepts_equal_nonzero_and_rejects_different() {
+        let seq = base_seq(512, 512);
+        let mut frame = base_key_frame(512, 512, ObuType::FrameHeader);
+        frame.quantization_params.base_q_idx = 100;
+        frame.quantization_params.diff_uv_delta = false;
+        frame.quantization_params.delta_q_u_dc = -4;
+        frame.quantization_params.delta_q_u_ac = 5;
+        frame.quantization_params.delta_q_v_dc = -4;
+        frame.quantization_params.delta_q_v_ac = 5;
+
+        let parsed = parse_seq_and_frame_hdr(&seq, &frame);
+        assert!(!parsed.quantization_params.diff_uv_delta);
+        assert_eq!(parsed.quantization_params.delta_q_u_dc, -4);
+        assert_eq!(parsed.quantization_params.delta_q_u_ac, 5);
+        assert_eq!(parsed.quantization_params.delta_q_v_dc, -4);
+        assert_eq!(parsed.quantization_params.delta_q_v_ac, 5);
+
+        // Differing V delta with diff_uv_delta == false must be refused.
+        frame.quantization_params.delta_q_v_ac = 6;
+        let mut buf = Vec::new();
+        assert!(Synthesizer::<FrameHeaderObu, _>::synthesize(&frame, &seq, &mut buf).is_err());
+    }
+
+    #[test]
+    fn f9_segmentation_update_data_on_inter_frame() {
+        use crate::codec::av1::parser::ObuAction;
+        use crate::codec::av1::parser::ParsedObu;
+        use crate::codec::av1::parser::Parser;
+
+        let seq = base_seq(512, 512);
+        let key = base_key_frame(512, 512, ObuType::Frame);
+
+        let mut inter = base_key_frame(512, 512, ObuType::Frame);
+        inter.frame_type = FrameType::InterFrame;
+        inter.frame_is_intra = false;
+        inter.showable_frame = true;
+        inter.error_resilient_mode = false;
+        inter.force_integer_mv = 0;
+        inter.primary_ref_frame = 0;
+        inter.is_filter_switchable = true;
+        inter.interpolation_filter = InterpolationFilter::Switchable;
+        inter.order_hint = 1;
+        inter.quantization_params.base_q_idx = 100;
+        // update_map = true, temporal_update = false, update_data = true:
+        // before the fix, the synthesizer wrote temporal_update (0) where update_data (1) belonged.
+        inter.segmentation_params.segmentation_enabled = true;
+        inter.segmentation_params.segmentation_update_map = true;
+        inter.segmentation_params.segmentation_temporal_update = false;
+        inter.segmentation_params.segmentation_update_data = true;
+        inter.segmentation_params.feature_enabled[0][0] = true;
+        inter.segmentation_params.feature_data[0][0] = -15;
+        inter.segmentation_params.feature_enabled[1][1] = true;
+        inter.segmentation_params.feature_data[1][1] = 7;
+
+        let mut seq_b = Vec::new();
+        Synthesizer::<SequenceHeaderObu, _>::synthesize(&seq, &mut seq_b).unwrap();
+        let mut key_b = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&key, &seq, &[&[0x11]], &mut key_b)
+            .unwrap();
+        let mut inter_b = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&inter, &seq, &[&[0x22]], &mut inter_b)
+            .unwrap();
+
+        let mut parser = Parser::default();
+        let ObuAction::Process(o) = parser.read_obu(&seq_b).unwrap() else { panic!() };
+        parser.parse_obu(o).unwrap();
+        let ObuAction::Process(o) = parser.read_obu(&key_b).unwrap() else { panic!() };
+        let ParsedObu::Frame(kf) = parser.parse_obu(o).unwrap() else { panic!() };
+        parser.ref_frame_update(&kf.header).unwrap();
+
+        let ObuAction::Process(o) = parser.read_obu(&inter_b).unwrap() else { panic!() };
+        let ParsedObu::Frame(pf) = parser.parse_obu(o).unwrap() else { panic!() };
+        assert!(pf.header.segmentation_params.segmentation_enabled);
+        assert!(pf.header.segmentation_params.segmentation_update_map);
+        assert!(!pf.header.segmentation_params.segmentation_temporal_update);
+        assert!(pf.header.segmentation_params.segmentation_update_data);
+        assert_eq!(pf.header.segmentation_params.feature_data[0][0], -15);
+        assert_eq!(pf.header.segmentation_params.feature_data[1][1], 7);
+    }
+
+    #[test]
+    fn f9_delta_lf_params_condition() {
+        let seq = base_seq(512, 512);
+        let mut frame = base_key_frame(512, 512, ObuType::FrameHeader);
+        frame.quantization_params.base_q_idx = 100;
+        frame.quantization_params.delta_q_present = true;
+        frame.quantization_params.delta_q_res = 2;
+        frame.loop_filter_params.delta_lf_present = true;
+        frame.loop_filter_params.delta_lf_res = 3;
+        frame.loop_filter_params.delta_lf_multi = true;
+        frame.allow_intrabc = false;
+
+        let parsed = parse_seq_and_frame_hdr(&seq, &frame);
+        assert!(parsed.quantization_params.delta_q_present);
+        assert_eq!(parsed.quantization_params.delta_q_res, 2);
+        assert!(parsed.loop_filter_params.delta_lf_present);
+        assert_eq!(parsed.loop_filter_params.delta_lf_res, 3);
+        assert!(parsed.loop_filter_params.delta_lf_multi);
+
+        // delta_lf_present without delta_q_present must be refused.
+        frame.quantization_params.delta_q_present = false;
+        let mut buf = Vec::new();
+        assert!(Synthesizer::<FrameHeaderObu, _>::synthesize(&frame, &seq, &mut buf).is_err());
+    }
+
+    #[test]
+    fn f9_loop_restoration_wire_order_and_unit_shift() {
+        let seq = base_seq(512, 512);
+        for &(types, shift, uv_shift) in &[
+            (
+                [
+                    FrameRestorationType::Wiener,
+                    FrameRestorationType::Sgrproj,
+                    FrameRestorationType::Switchable,
+                ],
+                0u8,
+                0u8,
+            ),
+            (
+                [
+                    FrameRestorationType::Sgrproj,
+                    FrameRestorationType::Wiener,
+                    FrameRestorationType::None,
+                ],
+                1u8,
+                1u8,
+            ),
+            (
+                [
+                    FrameRestorationType::Switchable,
+                    FrameRestorationType::None,
+                    FrameRestorationType::None,
+                ],
+                2u8,
+                0u8,
+            ),
+        ] {
+            let mut frame = base_key_frame(512, 512, ObuType::FrameHeader);
+            frame.quantization_params.base_q_idx = 100;
+            frame.loop_restoration_params.frame_restoration_type = types;
+            frame.loop_restoration_params.uses_lr = true;
+            frame.loop_restoration_params.uses_chroma_lr =
+                types[1] != FrameRestorationType::None || types[2] != FrameRestorationType::None;
+            frame.loop_restoration_params.lr_unit_shift = shift;
+            frame.loop_restoration_params.lr_uv_shift = uv_shift;
+
+            let parsed = parse_seq_and_frame_hdr(&seq, &frame);
+            assert_eq!(parsed.loop_restoration_params.frame_restoration_type, types);
+            assert_eq!(parsed.loop_restoration_params.lr_unit_shift, shift);
+            assert_eq!(parsed.loop_restoration_params.lr_uv_shift, uv_shift);
+        }
+    }
+
+    #[test]
+    fn f9_skip_mode_params() {
+        use crate::codec::av1::parser::ObuAction;
+        use crate::codec::av1::parser::ParsedObu;
+        use crate::codec::av1::parser::Parser;
+
+        let seq = base_seq(512, 512);
+        // Key frame with order_hint 0 into slot 0, inter frame with order_hint 1 into slot 1,
+        // then compound inter frame with order_hint 2 referencing slots 0 and 1 -> skip mode allowed!
+        let mut f0 = base_key_frame(512, 512, ObuType::Frame);
+        f0.order_hint = 0;
+        f0.quantization_params.base_q_idx = 100;
+
+        let mut f1 = base_key_frame(512, 512, ObuType::Frame);
+        f1.frame_type = FrameType::InterFrame;
+        f1.frame_is_intra = false;
+        f1.showable_frame = true;
+        f1.error_resilient_mode = false;
+        f1.force_integer_mv = 0;
+        f1.primary_ref_frame = 0;
+        f1.refresh_frame_flags = 1 << 1;
+        f1.order_hint = 1;
+        f1.is_filter_switchable = true;
+        f1.interpolation_filter = InterpolationFilter::Switchable;
+        f1.quantization_params.base_q_idx = 100;
+
+        let mut f2 = f1.clone();
+        f2.order_hint = 2;
+        f2.refresh_frame_flags = 1 << 2;
+        f2.ref_frame_idx = [1, 0, 0, 0, 0, 0, 0];
+        f2.order_hints[ReferenceFrameType::Last as usize] = 1;
+        f2.order_hints[ReferenceFrameType::Last2 as usize] = 0;
+        f2.reference_select = true;
+        f2.skip_mode_present = true;
+
+        let mut seq_b = Vec::new();
+        Synthesizer::<SequenceHeaderObu, _>::synthesize(&seq, &mut seq_b).unwrap();
+        let mut b0 = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&f0, &seq, &[&[1]], &mut b0).unwrap();
+        let mut b1 = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&f1, &seq, &[&[2]], &mut b1).unwrap();
+        let mut b2 = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&f2, &seq, &[&[3]], &mut b2).unwrap();
+
+        let mut parser = Parser::default();
+        let ObuAction::Process(o) = parser.read_obu(&seq_b).unwrap() else { panic!() };
+        parser.parse_obu(o).unwrap();
+        for bytes in [&b0, &b1] {
+            let ObuAction::Process(o) = parser.read_obu(bytes).unwrap() else { panic!() };
+            let ParsedObu::Frame(pf) = parser.parse_obu(o).unwrap() else { panic!() };
+            parser.ref_frame_update(&pf.header).unwrap();
+        }
+        let ObuAction::Process(o) = parser.read_obu(&b2).unwrap() else { panic!() };
+        let ParsedObu::Frame(pf2) = parser.parse_obu(o).unwrap() else { panic!() };
+        assert!(pf2.header.reference_select);
+        assert!(pf2.header.skip_mode_present);
+
+        // When skip mode is disallowed (reference_select == false), skip_mode_present == true fails.
+        f2.reference_select = false;
+        let mut bad = Vec::new();
+        assert!(Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&f2, &seq, &[&[3]], &mut bad)
+            .is_err());
+    }
+
+    #[test]
+    fn write_su_31_bit_negative_does_not_overflow() {
+        use crate::codec::av1::reader::Reader;
+
+        for &(val, expected) in &[
+            (-1i32, 0x7fff_ffffu32),
+            (-(1i32 << 30), 0x4000_0000u32),
+            (-123456789i32, (-123456789i32 as u32) & 0x7fff_ffffu32),
+            ((1i32 << 30) - 1, 0x3fff_ffffu32),
+        ] {
+            let mut buf = Vec::new();
+            let written = ObuWriter::new(&mut buf).write_su(31, val).unwrap();
+            assert_eq!(written, 31);
+            let raw = Reader::new(&buf).0.read_bits::<u32>(31).unwrap();
+            assert_eq!(raw, expected, "31-bit su encoding mismatch for {val}");
+        }
+    }
+
+    #[test]
+    fn obu_frame_rejects_show_existing_frame() {
+        use crate::codec::av1::parser::ObuAction;
+        use crate::codec::av1::parser::ParsedObu;
+        use crate::codec::av1::parser::Parser;
+
+        let seq = base_seq(512, 512);
+        let mut show_existing = base_key_frame(512, 512, ObuType::Frame);
+        show_existing.show_existing_frame = true;
+        show_existing.frame_to_show_map_idx = 0;
+
+        let mut buf = Vec::new();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame(
+                &show_existing,
+                &seq,
+                &[&[0x01]],
+                &mut buf
+            ),
+            Err(SynthesizerError::InvalidSyntaxElementValue("show_existing_frame"))
+        ));
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame_with_masks(
+                &show_existing,
+                &seq,
+                None,
+                &[&[0x01]],
+                &mut buf
+            ),
+            Err(SynthesizerError::InvalidSyntaxElementValue("show_existing_frame"))
+        ));
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame_header_aligned(
+                &show_existing,
+                &seq,
+                None,
+                &mut buf
+            ),
+            Err(SynthesizerError::InvalidSyntaxElementValue("show_existing_frame"))
+        ));
+
+        // Standalone OBU_FRAME_HEADER with show_existing_frame == true remains valid and
+        // round-trips through Parser after a showable reference frame is decoded.
+        let mut hidden_key = base_key_frame(512, 512, ObuType::Frame);
+        hidden_key.show_frame = false;
+        hidden_key.showable_frame = true;
+        hidden_key.error_resilient_mode = false;
+
+        let mut show_hdr = FrameHeaderObu {
+            obu_header: ObuHeader {
+                obu_type: ObuType::FrameHeader,
+                extension_flag: false,
+                has_size_field: true,
+                temporal_id: 0,
+                spatial_id: 0,
+            },
+            show_existing_frame: true,
+            frame_to_show_map_idx: 0,
+            ..Default::default()
+        };
+        let mut seq_b = Vec::new();
+        Synthesizer::<SequenceHeaderObu, _>::synthesize(&seq, &mut seq_b).unwrap();
+        let mut hidden_b = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(
+            &hidden_key,
+            &seq,
+            &[&[0x11]],
+            &mut hidden_b,
+        )
+        .unwrap();
+        let mut show_b = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize(&show_hdr, &seq, &mut show_b).unwrap();
+
+        let mut parser = Parser::default();
+        let ObuAction::Process(o) = parser.read_obu(&seq_b).unwrap() else { panic!() };
+        parser.parse_obu(o).unwrap();
+        let ObuAction::Process(o) = parser.read_obu(&hidden_b).unwrap() else { panic!() };
+        let ParsedObu::Frame(hf) = parser.parse_obu(o).unwrap() else { panic!() };
+        parser.ref_frame_update(&hf.header).unwrap();
+
+        let ObuAction::Process(o) = parser.read_obu(&show_b).unwrap() else { panic!() };
+        let ParsedObu::FrameHeader(parsed) = parser.parse_obu(o).unwrap() else { panic!() };
+        assert!(parsed.show_existing_frame);
+        assert_eq!(parsed.frame_to_show_map_idx, 0);
+
+        show_hdr.frame_to_show_map_idx = 8; // > 3 bits
+        show_b.clear();
+        assert!(Synthesizer::<FrameHeaderObu, _>::synthesize(&show_hdr, &seq, &mut show_b).is_err());
+    }
+
+    #[test]
+    fn cdef_params_secondary_strength_strict_set() {
+        let seq = base_seq(512, 512);
+        let mut frame = base_key_frame(512, 512, ObuType::FrameHeader);
+        frame.cdef_params.cdef_damping = 4;
+        frame.cdef_params.cdef_bits = 2;
+        frame.cdef_params.cdef_y_pri_strength[..4].copy_from_slice(&[0, 5, 10, 15]);
+        frame.cdef_params.cdef_y_sec_strength[..4].copy_from_slice(&[0, 1, 2, 4]);
+        frame.cdef_params.cdef_uv_pri_strength[..4].copy_from_slice(&[1, 6, 11, 14]);
+        frame.cdef_params.cdef_uv_sec_strength[..4].copy_from_slice(&[4, 2, 1, 0]);
+
+        let parsed = parse_seq_and_frame_hdr(&seq, &frame);
+        assert_eq!(parsed.cdef_params.cdef_y_sec_strength[..4], [0, 1, 2, 4]);
+        assert_eq!(parsed.cdef_params.cdef_uv_sec_strength[..4], [4, 2, 1, 0]);
+
+        // Value 3 is not in AV1 5.9.19's decoded set {0, 1, 2, 4} and must be rejected.
+        for bad_val in [3u32, 5u32] {
+            let mut bad_y = frame.clone();
+            bad_y.cdef_params.cdef_y_sec_strength[1] = bad_val;
+            let mut buf = Vec::new();
+            assert!(matches!(
+                Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_y, &seq, &mut buf),
+                Err(SynthesizerError::InvalidSyntaxElementValue("cdef_y_sec_strength"))
+            ));
+
+            let mut bad_uv = frame.clone();
+            bad_uv.cdef_params.cdef_uv_sec_strength[2] = bad_val;
+            buf.clear();
+            assert!(matches!(
+                Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_uv, &seq, &mut buf),
+                Err(SynthesizerError::InvalidSyntaxElementValue("cdef_uv_sec_strength"))
+            ));
+        }
+    }
+
+    #[test]
+    fn lr_params_and_header_num_planes_validation() {
+        let mut seq = base_seq(512, 512);
+        let mut frame = base_key_frame(512, 512, ObuType::FrameHeader);
+        frame.loop_restoration_params.frame_restoration_type = [
+            FrameRestorationType::Wiener,
+            FrameRestorationType::None,
+            FrameRestorationType::None,
+        ];
+        frame.loop_restoration_params.uses_lr = true;
+        frame.loop_restoration_params.uses_chroma_lr = false;
+        frame.loop_restoration_params.lr_unit_shift = 1;
+
+        // Invalid num_planes (0, 2, 4) must return Err without OOB panic or 0-bit emission.
+        for bad_planes in [0u32, 2, 4, 99] {
+            seq.num_planes = bad_planes;
+            let mut buf = Vec::new();
+            assert!(matches!(
+                Synthesizer::<FrameHeaderObu, _>::synthesize(&frame, &seq, &mut buf),
+                Err(SynthesizerError::InvalidSyntaxElementValue("NumPlanes"))
+            ));
+        }
+
+        // Valid monochrome (num_planes == 1) round-trips cleanly.
+        seq.num_planes = 1;
+        seq.color_config.mono_chrome = true;
+        seq.color_config.separate_uv_delta_q = false;
+        let parsed = parse_seq_and_frame_hdr(&seq, &frame);
+        assert_eq!(parsed.loop_restoration_params.frame_restoration_type[0], FrameRestorationType::Wiener);
+        assert!(parsed.loop_restoration_params.uses_lr);
+        assert!(!parsed.loop_restoration_params.uses_chroma_lr);
+    }
+
+    #[test]
+    fn order_hint_bits_validation_rejects_zero_and_mismatch() {
+        let mut seq = base_seq(512, 512);
+        let mut inter = base_key_frame(512, 512, ObuType::FrameHeader);
+        inter.frame_type = FrameType::InterFrame;
+        inter.frame_is_intra = false;
+        inter.showable_frame = true;
+        inter.error_resilient_mode = false;
+        inter.force_integer_mv = 0;
+        inter.primary_ref_frame = 0;
+        inter.reference_select = true;
+        inter.is_filter_switchable = true;
+        inter.interpolation_filter = InterpolationFilter::Switchable;
+
+        // enable_order_hint == true with order_hint_bits == 0 previously panicked on 1 << (0 - 1)
+        // in get_relative_dist inside skip_mode_params.
+        for (bits, bits_minus_1) in [(0, -1), (0, 0), (-1, -2), (9, 8)] {
+            seq.enable_order_hint = true;
+            seq.order_hint_bits = bits;
+            seq.order_hint_bits_minus_1 = bits_minus_1;
+            let mut buf = Vec::new();
+            assert!(matches!(
+                Synthesizer::<FrameHeaderObu, _>::synthesize(&inter, &seq, &mut buf),
+                Err(SynthesizerError::InvalidSyntaxElementValue("OrderHintBits"))
+            ));
+        }
+
+        // Mismatch between order_hint_bits and order_hint_bits_minus_1 + 1.
+        seq.enable_order_hint = true;
+        seq.order_hint_bits = 8;
+        seq.order_hint_bits_minus_1 = 6;
+        let mut buf = Vec::new();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&inter, &seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("order_hint_bits_minus_1"))
+        ));
+
+        // enable_order_hint == false with non-zero order_hint_bits.
+        seq.enable_order_hint = false;
+        seq.order_hint_bits = 8;
+        seq.order_hint_bits_minus_1 = 7;
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&inter, &seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("OrderHintBits"))
+        ));
+    }
+
+    #[test]
+    fn skip_mode_params_rejects_order_hints_mismatch_with_ref_order_hint() {
+        use crate::codec::av1::parser::ObuAction;
+        use crate::codec::av1::parser::ParsedObu;
+        use crate::codec::av1::parser::Parser;
+
+        let seq = base_seq(512, 512);
+        let mut f0 = base_key_frame(512, 512, ObuType::Frame);
+        f0.order_hint = 0;
+
+        let mut f1 = base_key_frame(512, 512, ObuType::Frame);
+        f1.frame_type = FrameType::InterFrame;
+        f1.frame_is_intra = false;
+        f1.showable_frame = true;
+        f1.error_resilient_mode = false;
+        f1.force_integer_mv = 0;
+        f1.primary_ref_frame = 0;
+        f1.refresh_frame_flags = 1 << 1;
+        f1.order_hint = 1;
+        f1.is_filter_switchable = true;
+        f1.interpolation_filter = InterpolationFilter::Switchable;
+
+        // Error-resilient compound inter frame signaling ref_order_hint explicitly.
+        let mut f2 = f1.clone();
+        f2.error_resilient_mode = true;
+        f2.primary_ref_frame = PRIMARY_REF_NONE;
+        f2.order_hint = 2;
+        f2.refresh_frame_flags = 1 << 2;
+        f2.ref_frame_idx = [1, 0, 0, 0, 0, 0, 0];
+        f2.ref_order_hint = [0, 1, 0, 0, 0, 0, 0, 0];
+        f2.reference_select = true;
+        f2.skip_mode_present = true;
+
+        // With mismatched order_hints (left at 0 for Last while ref_order_hint[1] == 1),
+        // synthesizer must reject rather than silently desyncing by 1 bit.
+        let mut bad_buf = Vec::new();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&f2, &seq, &[&[3]], &mut bad_buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("order_hints"))
+        ));
+
+        // Once order_hints[1..=7] agrees with ref_order_hint[ref_frame_idx[i]], round-trip passes.
+        f2.order_hints[ReferenceFrameType::Last as usize] = 1;
+        let mut seq_b = Vec::new();
+        Synthesizer::<SequenceHeaderObu, _>::synthesize(&seq, &mut seq_b).unwrap();
+        let mut b0 = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&f0, &seq, &[&[1]], &mut b0).unwrap();
+        let mut b1 = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&f1, &seq, &[&[2]], &mut b1).unwrap();
+        let mut b2 = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&f2, &seq, &[&[3]], &mut b2).unwrap();
+
+        let mut parser = Parser::default();
+        let ObuAction::Process(o) = parser.read_obu(&seq_b).unwrap() else { panic!() };
+        parser.parse_obu(o).unwrap();
+        for bytes in [&b0, &b1] {
+            let ObuAction::Process(o) = parser.read_obu(bytes).unwrap() else { panic!() };
+            let ParsedObu::Frame(pf) = parser.parse_obu(o).unwrap() else { panic!() };
+            parser.ref_frame_update(&pf.header).unwrap();
+        }
+        let ObuAction::Process(o) = parser.read_obu(&b2).unwrap() else { panic!() };
+        let ParsedObu::Frame(pf2) = parser.parse_obu(o).unwrap() else { panic!() };
+        assert!(pf2.header.skip_mode_present);
+    }
+
+    #[test]
+    fn loop_filter_params_strict_validation() {
+        let seq = base_seq(512, 512);
+        let mut buf = Vec::new();
+
+        // 1. mode_deltas >= 4 must be rejected upfront even when deltas are not coded.
+        let base_frame = base_key_frame(512, 512, ObuType::Frame);
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame_with_masks(
+                &base_frame,
+                &seq,
+                Some(LoopFilterDeltaUpdateMasks { ref_deltas: 0, mode_deltas: 4 }),
+                &[&[0x01]],
+                &mut buf,
+            ),
+            Err(SynthesizerError::InvalidSyntaxElementValue("update_mode_delta"))
+        ));
+
+        // 2. Non-zero masks rejected when !loop_filter_delta_enabled.
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame_with_masks(
+                &base_frame,
+                &seq,
+                Some(LoopFilterDeltaUpdateMasks { ref_deltas: 1, mode_deltas: 0 }),
+                &[&[0x01]],
+                &mut buf,
+            ),
+            Err(SynthesizerError::InvalidSyntaxElementValue("loop_filter_delta_update"))
+        ));
+
+        // 3. Non-zero masks rejected when loop_filter_delta_enabled && !loop_filter_delta_update.
+        let mut no_update = base_frame.clone();
+        no_update.loop_filter_params.loop_filter_delta_enabled = true;
+        no_update.loop_filter_params.loop_filter_delta_update = false;
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame_with_masks(
+                &no_update,
+                &seq,
+                Some(LoopFilterDeltaUpdateMasks { ref_deltas: 0, mode_deltas: 1 }),
+                &[&[0x01]],
+                &mut buf,
+            ),
+            Err(SynthesizerError::InvalidSyntaxElementValue("loop_filter_delta_update"))
+        ));
+        // Zero masks are accepted when deltas are not coded.
+        buf.clear();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame_with_masks(
+            &no_update,
+            &seq,
+            Some(LoopFilterDeltaUpdateMasks { ref_deltas: 0, mode_deltas: 0 }),
+            &[&[0x01]],
+            &mut buf,
+        )
+        .unwrap();
+
+        // 4. Non-zero masks rejected when coded_lossless or allow_intrabc.
+        let mut lossless = base_frame.clone();
+        lossless.quantization_params.base_q_idx = 0;
+        lossless.coded_lossless = true;
+        lossless.all_lossless = true;
+        lossless.lossless_array = [true; MAX_SEGMENTS];
+        lossless.tx_mode = TxMode::Only4x4;
+        lossless.tx_mode_select = 0;
+        lossless.loop_filter_params.loop_filter_delta_enabled = true;
+        lossless.loop_filter_params.loop_filter_delta_update = true;
+        lossless.loop_filter_params.loop_filter_ref_deltas = [1, 0, 0, 0, -1, 0, -1, -1];
+        lossless.loop_filter_params.loop_filter_mode_deltas = [0, 0];
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame_with_masks(
+                &lossless,
+                &seq,
+                Some(LoopFilterDeltaUpdateMasks { ref_deltas: 1, mode_deltas: 0 }),
+                &[&[0x01]],
+                &mut buf,
+            ),
+            Err(SynthesizerError::InvalidSyntaxElementValue("loop_filter_delta_update"))
+        ));
+
+        let mut seq_ibc = seq.clone();
+        seq_ibc.seq_choose_screen_content_tools = true;
+        seq_ibc.seq_force_screen_content_tools = SELECT_SCREEN_CONTENT_TOOLS as u32;
+        seq_ibc.seq_choose_integer_mv = true;
+        seq_ibc.seq_force_integer_mv = SELECT_INTEGER_MV as u32;
+        let mut intrabc = base_frame.clone();
+        intrabc.allow_screen_content_tools = 1;
+        intrabc.allow_intrabc = true;
+        intrabc.loop_filter_params.loop_filter_delta_enabled = true;
+        intrabc.loop_filter_params.loop_filter_delta_update = true;
+        intrabc.loop_filter_params.loop_filter_ref_deltas = [1, 0, 0, 0, -1, 0, -1, -1];
+        intrabc.loop_filter_params.loop_filter_mode_deltas = [0, 0];
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame_with_masks(
+                &intrabc,
+                &seq_ibc,
+                Some(LoopFilterDeltaUpdateMasks { ref_deltas: 0, mode_deltas: 1 }),
+                &[&[0x01]],
+                &mut buf,
+            ),
+            Err(SynthesizerError::InvalidSyntaxElementValue("loop_filter_delta_update"))
+        ));
+        // Zero masks on allow_intrabc pass cleanly through loop_filter_params.
+        buf.clear();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame_with_masks(
+            &intrabc,
+            &seq_ibc,
+            Some(LoopFilterDeltaUpdateMasks { ref_deltas: 0, mode_deltas: 0 }),
+            &[&[0x01]],
+            &mut buf,
+        )
+        .unwrap();
+
+        // 5. !loop_filter_delta_enabled && loop_filter_delta_update rejected.
+        let mut bad_update_flag = base_key_frame(512, 512, ObuType::FrameHeader);
+        bad_update_flag.loop_filter_params.loop_filter_delta_enabled = false;
+        bad_update_flag.loop_filter_params.loop_filter_delta_update = true;
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_update_flag, &seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("loop_filter_delta_update"))
+        ));
+
+        // 6. Non-zero uncoded chroma filter levels rejected when luma levels are both 0.
+        let mut bad_chroma_zero_luma = base_key_frame(512, 512, ObuType::FrameHeader);
+        bad_chroma_zero_luma.loop_filter_params.loop_filter_level = [0, 0, 4, 0];
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_chroma_zero_luma, &seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("loop_filter_level"))
+        ));
+        bad_chroma_zero_luma.loop_filter_params.loop_filter_level = [0, 0, 0, 7];
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_chroma_zero_luma, &seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("loop_filter_level"))
+        ));
+
+        // 7. Non-zero uncoded chroma filter levels rejected when monochrome (num_planes == 1).
+        let mut mono_seq = base_seq(512, 512);
+        mono_seq.num_planes = 1;
+        mono_seq.color_config.mono_chrome = true;
+        mono_seq.color_config.separate_uv_delta_q = false;
+        let mut bad_chroma_mono = base_key_frame(512, 512, ObuType::FrameHeader);
+        bad_chroma_mono.loop_filter_params.loop_filter_level = [10, 10, 5, 0];
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_chroma_mono, &mono_seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("loop_filter_level"))
+        ));
+    }
+
+    #[test]
+    fn buffer_removal_time_gating_and_per_frame_values() {
+        let mut seq = base_seq(512, 512);
+        seq.timing_info_present_flag = true;
+        seq.timing_info.num_units_in_display_tick = 1;
+        seq.timing_info.time_scale = 30;
+        seq.timing_info.equal_picture_interval = true;
+        seq.decoder_model_info_present_flag = true;
+        seq.decoder_model_info.buffer_delay_length_minus_1 = 9;
+        seq.decoder_model_info.num_units_in_decoding_tick = 1;
+        seq.decoder_model_info.buffer_removal_time_length_minus_1 = 11; // 12 bits
+        seq.decoder_model_info.frame_presentation_time_length_minus_1 = 9;
+        seq.operating_points_cnt_minus_1 = 1;
+        seq.operating_points[0].idc = 0;
+        seq.operating_points[0].decoder_model_present_for_this_op = true;
+        seq.operating_points[0].decoder_buffer_delay = 555;
+        seq.operating_points[0].encoder_buffer_delay = 111;
+        seq.operating_points[1].idc = 0x0101; // spatial 0, temporal 0
+        seq.operating_points[1].decoder_model_present_for_this_op = true;
+        seq.operating_points[1].decoder_buffer_delay = 777;
+        seq.operating_points[1].encoder_buffer_delay = 222;
+
+        // When buffer_removal_time_present_flag == false, NO removal times may be emitted.
+        let mut frame_absent = base_key_frame(512, 512, ObuType::FrameHeader);
+        frame_absent.buffer_removal_time_present_flag = false;
+        let parsed_absent = parse_seq_and_frame_hdr(&seq, &frame_absent);
+        assert!(!parsed_absent.buffer_removal_time_present_flag);
+        assert_eq!(parsed_absent.buffer_removal_time[0], 0);
+        assert_eq!(parsed_absent.buffer_removal_time[1], 0);
+
+        // When buffer_removal_time_present_flag == true, emit per-frame buffer_removal_time[op],
+        // NOT sequence decoder_buffer_delay!
+        let mut frame_present = base_key_frame(512, 512, ObuType::FrameHeader);
+        frame_present.buffer_removal_time_present_flag = true;
+        frame_present.buffer_removal_time[0] = 1234;
+        frame_present.buffer_removal_time[1] = 2345;
+        let parsed_present = parse_seq_and_frame_hdr(&seq, &frame_present);
+        assert!(parsed_present.buffer_removal_time_present_flag);
+        assert_eq!(parsed_present.buffer_removal_time[0], 1234);
+        assert_eq!(parsed_present.buffer_removal_time[1], 2345);
+
+        // Out-of-bounds operating_points_cnt_minus_1 and buffer_removal_time_length_minus_1 rejected.
+        let mut bad_seq = seq.clone();
+        bad_seq.operating_points_cnt_minus_1 = MAX_NUM_OPERATING_POINTS as u32;
+        let mut buf = Vec::new();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&frame_present, &bad_seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("operating_points_cnt_minus_1"))
+        ));
+
+        let mut bad_len_seq = seq.clone();
+        bad_len_seq.decoder_model_info.buffer_removal_time_length_minus_1 = 32;
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&frame_present, &bad_len_seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("buffer_removal_time_length_minus_1"))
+        ));
+
+        // buffer_removal_time_present_flag == true without decoder_model_info_present_flag rejected.
+        let plain_seq = base_seq(512, 512);
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&frame_present, &plain_seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("buffer_removal_time_present_flag"))
+        ));
+    }
+
+    #[test]
+    fn frame_id_numbers_inter_returns_unsupported_and_intra_roundtrips() {
+        let mut seq = base_seq(512, 512);
+        seq.frame_id_numbers_present_flag = true;
+        seq.delta_frame_id_length_minus_2 = 5; // 7 bits
+        seq.additional_frame_id_length_minus_1 = 2; // idLen = 5 + 2 + 3 = 10 bits
+
+        // Intra key frame with frame_id_numbers_present_flag == true round-trips cleanly.
+        let mut key = base_key_frame(512, 512, ObuType::FrameHeader);
+        key.current_frame_id = 42;
+        let parsed = parse_seq_and_frame_hdr(&seq, &key);
+        assert_eq!(parsed.current_frame_id, 42);
+
+        // Inter frame with frame_id_numbers_present_flag == true must return Unsupported cleanly
+        // (even when current_frame_id == 0 < ref_frame_idx[0], which previously underflowed).
+        let mut inter = base_key_frame(512, 512, ObuType::FrameHeader);
+        inter.frame_type = FrameType::InterFrame;
+        inter.frame_is_intra = false;
+        inter.showable_frame = true;
+        inter.error_resilient_mode = false;
+        inter.force_integer_mv = 0;
+        inter.primary_ref_frame = 0;
+        inter.current_frame_id = 0;
+        inter.ref_frame_idx = [3, 2, 1, 0, 0, 0, 0];
+        let mut buf = Vec::new();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&inter, &seq, &mut buf),
+            Err(SynthesizerError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn implied_flags_reduced_still_and_force_integer_mv() {
+        use crate::codec::av1::parser::ObuAction;
+        use crate::codec::av1::parser::ParsedObu;
+        use crate::codec::av1::parser::Parser;
+
+        // 1 & 2: reduced_still_picture_header implies show_existing_frame == false and
+        // showable_frame == false.
+        let mut still_seq = base_seq(512, 512);
+        still_seq.still_picture = true;
+        still_seq.reduced_still_picture_header = true;
+        still_seq.enable_order_hint = false;
+        still_seq.order_hint_bits = 0;
+        still_seq.order_hint_bits_minus_1 = -1;
+        still_seq.seq_choose_screen_content_tools = true;
+        still_seq.seq_force_screen_content_tools = SELECT_SCREEN_CONTENT_TOOLS as u32;
+        still_seq.seq_choose_integer_mv = true;
+        still_seq.seq_force_integer_mv = SELECT_INTEGER_MV as u32;
+
+        let mut still_frame = base_key_frame(512, 512, ObuType::FrameHeader);
+        still_frame.show_existing_frame = false;
+        still_frame.show_frame = true;
+        still_frame.showable_frame = false;
+        still_frame.disable_frame_end_update_cdf = true;
+
+        let parsed_still = parse_seq_and_frame_hdr(&still_seq, &still_frame);
+        assert!(!parsed_still.show_existing_frame);
+        assert!(parsed_still.show_frame);
+        assert!(!parsed_still.showable_frame);
+
+        let mut bad_existing = still_frame.clone();
+        bad_existing.show_existing_frame = true;
+        let mut buf = Vec::new();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_existing, &still_seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("show_existing_frame"))
+        ));
+
+        let mut bad_showable = still_frame.clone();
+        bad_showable.showable_frame = true;
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_showable, &still_seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("showable_frame"))
+        ));
+
+        // 3: Inter frame with force_integer_mv != 0 implies allow_high_precision_mv == false.
+        let mut seq = base_seq(512, 512);
+        seq.seq_choose_screen_content_tools = true;
+        seq.seq_force_screen_content_tools = SELECT_SCREEN_CONTENT_TOOLS as u32;
+        seq.seq_choose_integer_mv = true;
+        seq.seq_force_integer_mv = SELECT_INTEGER_MV as u32;
+
+        let key = base_key_frame(512, 512, ObuType::Frame);
+        let mut inter = base_key_frame(512, 512, ObuType::Frame);
+        inter.frame_type = FrameType::InterFrame;
+        inter.frame_is_intra = false;
+        inter.showable_frame = true;
+        inter.error_resilient_mode = false;
+        inter.allow_screen_content_tools = 1;
+        inter.force_integer_mv = 1;
+        inter.allow_high_precision_mv = false;
+        inter.primary_ref_frame = 0;
+        inter.order_hint = 1;
+        inter.is_filter_switchable = true;
+        inter.interpolation_filter = InterpolationFilter::Switchable;
+
+        let mut seq_b = Vec::new();
+        Synthesizer::<SequenceHeaderObu, _>::synthesize(&seq, &mut seq_b).unwrap();
+        let mut key_b = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&key, &seq, &[&[1]], &mut key_b)
+            .unwrap();
+        let mut inter_b = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&inter, &seq, &[&[2]], &mut inter_b)
+            .unwrap();
+
+        let mut parser = Parser::default();
+        let ObuAction::Process(o) = parser.read_obu(&seq_b).unwrap() else { panic!() };
+        parser.parse_obu(o).unwrap();
+        let ObuAction::Process(o) = parser.read_obu(&key_b).unwrap() else { panic!() };
+        let ParsedObu::Frame(kf) = parser.parse_obu(o).unwrap() else { panic!() };
+        parser.ref_frame_update(&kf.header).unwrap();
+        let ObuAction::Process(o) = parser.read_obu(&inter_b).unwrap() else { panic!() };
+        let ParsedObu::Frame(pf) = parser.parse_obu(o).unwrap() else { panic!() };
+        assert_eq!(pf.header.force_integer_mv, 1);
+        assert!(!pf.header.allow_high_precision_mv);
+
+        // allow_high_precision_mv == true with force_integer_mv != 0 must be rejected.
+        inter.allow_high_precision_mv = true;
+        inter_b.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize_frame(&inter, &seq, &[&[2]], &mut inter_b),
+            Err(SynthesizerError::InvalidSyntaxElementValue("allow_high_precision_mv"))
+        ));
+    }
+
+    #[test]
+    fn superres_frame_size_and_render_size_roundtrip_and_validation() {
+        let mut seq = base_seq(1920, 1080);
+        seq.enable_superres = true;
+
+        // Round-trip superres 1920 -> denom 12 -> 1280 for both frame_size_override_flag values.
+        for override_flag in [false, true] {
+            let mut frame = base_key_frame(1920, 1080, ObuType::FrameHeader);
+            frame.frame_size_override_flag = override_flag;
+            frame.use_superres = true;
+            frame.superres_denom = 12;
+            frame.upscaled_width = 1920;
+            frame.frame_width = 1280;
+            frame.frame_height = 1080;
+            frame.render_width = 1920;
+            frame.render_height = 1080;
+
+            let parsed = parse_seq_and_frame_hdr(&seq, &frame);
+            assert!(parsed.use_superres);
+            assert_eq!(parsed.superres_denom, 12);
+            assert_eq!(parsed.upscaled_width, 1920);
+            assert_eq!(parsed.frame_width, 1280);
+            assert_eq!(parsed.frame_height, 1080);
+            assert_eq!(parsed.render_width, 1920);
+            assert_eq!(parsed.render_height, 1080);
+        }
+
+        // frame_size_override_flag with upscaled_width or frame_height > max must be rejected.
+        let mut over_w = base_key_frame(1920, 1080, ObuType::FrameHeader);
+        over_w.frame_size_override_flag = true;
+        over_w.upscaled_width = 1921;
+        over_w.frame_width = 1921;
+        over_w.render_width = 1921;
+        let mut buf = Vec::new();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&over_w, &seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("UpscaledWidth"))
+        ));
+
+        let mut over_h = base_key_frame(1920, 1080, ObuType::FrameHeader);
+        over_h.frame_size_override_flag = true;
+        over_h.frame_height = 1081;
+        over_h.render_height = 1081;
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&over_h, &seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("FrameHeight"))
+        ));
+
+        // Mismatched coded frame_width for superres must be rejected.
+        let mut bad_coded_w = base_key_frame(1920, 1080, ObuType::FrameHeader);
+        bad_coded_w.use_superres = true;
+        bad_coded_w.superres_denom = 12;
+        bad_coded_w.upscaled_width = 1920;
+        bad_coded_w.frame_width = 1920; // should be 1280
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_coded_w, &seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("FrameWidth"))
+        ));
+
+        // superres_denom outside 9..=16 must be rejected without underflow.
+        for bad_denom in [0u32, 8, 17] {
+            let mut bad_denom_frame = base_key_frame(1920, 1080, ObuType::FrameHeader);
+            bad_denom_frame.use_superres = true;
+            bad_denom_frame.superres_denom = bad_denom;
+            buf.clear();
+            assert!(matches!(
+                Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_denom_frame, &seq, &mut buf),
+                Err(SynthesizerError::InvalidSyntaxElementValue("superres_denom"))
+            ));
+        }
+
+        // render_width == 0 or render_height == 0 must be rejected without underflow.
+        let mut bad_rw = base_key_frame(1920, 1080, ObuType::FrameHeader);
+        bad_rw.render_and_frame_size_different = true;
+        bad_rw.render_width = 0;
+        bad_rw.render_height = 1080;
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_rw, &seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("RenderWidth"))
+        ));
+
+        let mut bad_rh = base_key_frame(1920, 1080, ObuType::FrameHeader);
+        bad_rh.render_and_frame_size_different = true;
+        bad_rh.render_width = 1920;
+        bad_rh.render_height = 0;
+        buf.clear();
+        assert!(matches!(
+            Synthesizer::<FrameHeaderObu, _>::synthesize(&bad_rh, &seq, &mut buf),
+            Err(SynthesizerError::InvalidSyntaxElementValue("RenderHeight"))
+        ));
     }
 }

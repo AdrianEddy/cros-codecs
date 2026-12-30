@@ -31,7 +31,7 @@ const MAX_REF_IDX_ACTIVE: u32 = 15;
 // 142606336). Level 8.5 sets no limit, leaving a decoder to examine the stream
 // for what it can decode (A.4.1's NOTE): this parser takes no dimension past the
 // largest any other level allows.
-const MAX_PIC_DIMENSION: u32 = 33776;
+pub(crate) const MAX_PIC_DIMENSION: u32 = 33776;
 
 // 7.4.3.2.1:
 // num_short_term_ref_pic_sets specifies the number of st_ref_pic_set( ) syntax
@@ -1434,6 +1434,23 @@ pub struct ScalingLists {
     pub scaling_list_32x32: [[u8; 64]; 6],
 }
 
+impl ScalingLists {
+    /// Returns the ITU-T H.265 Table 7-5 / 7-6 default scaling lists that [`Parser::parse_pps`]
+    /// populates when `pps_scaling_list_data_present_flag` is 0.
+    pub(crate) fn spec_default() -> Self {
+        let mut sl = Self::default();
+        for size_id in 0..4 {
+            let step = if size_id == 3 { 3 } else { 1 };
+            let mut matrix_id = 0;
+            while matrix_id < 6 {
+                Parser::fill_default_scaling_list(&mut sl, size_id, matrix_id);
+                matrix_id += step;
+            }
+        }
+        sl
+    }
+}
+
 impl Default for ScalingLists {
     fn default() -> Self {
         Self {
@@ -1812,6 +1829,11 @@ pub struct SliceHeader {
     pub curr_rps_idx: u8,
     /// Number of bits taken by st_ref_pic_set minus Emulation Prevention Bytes.
     pub st_rps_bits: u32,
+
+    /// Whether `byte_alignment()` at the end of `slice_segment_header()` has the required
+    /// leading 1 bit followed by 0 bits up to the byte boundary (H.265 7.3.2.11). Ignored by
+    /// decoding; used by encoder self-checks.
+    pub alignment_ok: bool,
 }
 
 impl Default for SliceHeader {
@@ -1870,6 +1892,7 @@ impl Default for SliceHeader {
             n_emulation_prevention_bytes: Default::default(),
             curr_rps_idx: Default::default(),
             st_rps_bits: Default::default(),
+            alignment_ok: Default::default(),
         }
     }
 }
@@ -1907,6 +1930,7 @@ impl<'a> Slice<'a> {
             let n_emulation_prevention_bytes = self.header.n_emulation_prevention_bytes;
             let curr_rps_idx = self.header.curr_rps_idx;
             let st_rps_bits = self.header.st_rps_bits;
+            let alignment_ok = self.header.alignment_ok;
 
             self.header = header;
 
@@ -1922,6 +1946,7 @@ impl<'a> Slice<'a> {
             self.header.n_emulation_prevention_bytes = n_emulation_prevention_bytes;
             self.header.curr_rps_idx = curr_rps_idx;
             self.header.st_rps_bits = st_rps_bits;
+            self.header.alignment_ok = alignment_ok;
 
             Ok(())
         }
@@ -3730,14 +3755,7 @@ impl Parser {
         if pps.scaling_list_data_present_flag {
             Self::parse_scaling_list_data(&mut pps.scaling_list, &mut r)?;
         } else {
-            for size_id in 0..4 {
-                let mut matrix_id = 0;
-                while matrix_id < 6 {
-                    Self::fill_default_scaling_list(&mut pps.scaling_list, size_id, matrix_id);
-                    let step = if size_id == 3 { 3 } else { 1 };
-                    matrix_id += step;
-                }
-            }
+            pps.scaling_list = ScalingLists::spec_default();
         }
 
         pps.lists_modification_present_flag = r.read_bit()?;
@@ -4327,9 +4345,11 @@ impl Parser {
         }
 
         // byte_alignment()
-        r.skip_bits(1)?; // Alignment bit
+        // H.265 7.3.2.11 byte_alignment(): a 1 bit followed by 0 bits up to the byte border.
+        let align_one = r.read_bit()?;
         let num_bits = r.num_bits_left() % 8;
-        r.skip_bits(num_bits)?;
+        let align_zeros = if num_bits == 0 { true } else { r.read_bits::<u32>(num_bits)? == 0 };
+        hdr.alignment_ok = align_one && align_zeros;
 
         let epb = r.num_epb();
         hdr.header_bit_size = ((nalu.size - epb) * 8 - r.num_bits_left()) as u32;
