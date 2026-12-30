@@ -1930,6 +1930,7 @@ where
     /// `ref_order_hint[ref_frame_idx[i]]` so the synthesizer and decoder cannot desync by 1 bit.
     fn skip_mode_params(&mut self, sequence: &'o SequenceHeaderObu) -> SynthesizerResult<()> {
         if !self.obu.frame_is_intra
+            && self.obu.reference_select
             && self.obu.error_resilient_mode
             && sequence.enable_order_hint
             && !self.obu.frame_refs_short_signaling
@@ -3123,6 +3124,24 @@ mod tests {
         let ObuAction::Process(o) = parser.read_obu(&b2).unwrap() else { panic!() };
         let ParsedObu::Frame(pf2) = parser.parse_obu(o).unwrap() else { panic!() };
         assert!(pf2.header.skip_mode_present);
+
+        // When `reference_select` is false (single-reference LowDelay inter frame), skip mode is
+        // unconditionally disallowed and `order_hints` is never read; leaving `order_hints`
+        // default-zeroed while `ref_order_hint[0] != 0` must still synthesize cleanly.
+        let mut f_single = f2;
+        f_single.reference_select = false;
+        f_single.skip_mode_present = false;
+        f_single.ref_frame_idx = [0; REFS_PER_FRAME];
+        f_single.ref_order_hint = [1, 0, 0, 0, 0, 0, 0, 0];
+        f_single.order_hints = [0; 8];
+        let mut single_buf = Vec::new();
+        Synthesizer::<FrameHeaderObu, _>::synthesize_frame(
+            &f_single,
+            &seq,
+            &[&[3]],
+            &mut single_buf,
+        )
+        .unwrap();
     }
 
     #[test]

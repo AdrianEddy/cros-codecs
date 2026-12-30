@@ -265,3 +265,34 @@ fn a_refused_submit_is_answered_after_the_outputs_submitted_before_it() {
     assert_ended(fault(encoder.poll()));
     assert_eq!(script.borrow().synced, [0]);
 }
+
+/// When `encode` fails inside backend submission (`execute`), no `ReconPromise` enters
+/// `recon_queue`. `StatelessEncoder` must cancel the predictor's pending reconstruction entry so
+/// a subsequent forced keyframe's reconstruction is not discarded as obsolete and following P
+/// frames code cleanly.
+#[test]
+fn a_refused_encode_keeps_pending_recons_aligned_for_forced_idr_recovery() {
+    let (mut encoder, script) = encoder(Script { refused: Some(1), ..Default::default() });
+    // Frame 0 (IDR) succeeds and its reconstruction is delivered.
+    encoder.encode(meta(0), 0).expect("frame 0 is submitted");
+    assert!(encoder.poll().expect("poll after frame 0").is_none());
+
+    // Frame 1 (P) is refused synchronously during `encode`.
+    let err = encoder.encode(meta(1), 1).expect_err("frame 1 is refused by backend");
+    assert!(matches!(err, EncodeError::StatelessBackendError(StatelessBackendError::Other(_))));
+
+    // Frame 2 (forced IDR) recovers; its reconstruction must populate the predictor rather than
+    // being dropped against an orphaned pending slot from refused frame 1.
+    let mut forced_meta = meta(2);
+    forced_meta.force_keyframe = true;
+    encoder.encode(forced_meta, 2).expect("forced IDR recovers");
+    assert!(encoder.poll().expect("poll delivers frame 2 recon").is_none());
+
+    // Frame 3 (P) must code immediately off frame 2's reconstruction.
+    encoder.encode(meta(3), 3).expect("frame 3 codes off recovered IDR");
+    script.borrow_mut().ready.extend([0, 2, 3]);
+    assert_eq!(output(encoder.poll()), 0);
+    assert_eq!(output(encoder.poll()), 2);
+    assert_eq!(output(encoder.poll()), 3);
+    assert!(encoder.poll().expect("drained").is_none());
+}

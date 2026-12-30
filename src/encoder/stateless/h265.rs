@@ -38,7 +38,7 @@ use crate::encoder::PredictionStructure;
 use crate::encoder::Tunings;
 use crate::BlockingMode;
 
-mod predictor;
+pub(super) mod predictor;
 
 #[cfg(feature = "vaapi")]
 pub mod vaapi;

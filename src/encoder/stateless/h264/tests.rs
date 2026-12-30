@@ -497,6 +497,9 @@ fn after_a_refused_request_only_a_forced_keyframe_codes() {
             let request = pred.new_frame((), frame_meta(refused)).unwrap();
             assert_eq!(request.len(), 1, "refused {refused}: the frame is requested");
             assert_eq!(request[0].is_idr, refused == 0, "refused {refused}: an IDR or a P frame");
+            // Mirror `StatelessEncoder::execute_requests` cancelling the unsubmitted request's
+            // pending reconstruction slot when `encode_slice` refuses it.
+            pred.cancel_pending_recons(request.len());
         };
 
         let mut stalled = predictor(30);

@@ -52,49 +52,9 @@ pub(crate) const MAX_BASE_QINDEX: u32 = 255;
 /// of this encoder has no primary reference frame, so these are the deltas in force.
 const DEFAULT_LOOP_FILTER_REF_DELTAS: [i8; TOTAL_REFS_PER_FRAME] = [1, 0, 0, 0, -1, 0, -1, -1];
 
-/// The in-loop filters of a frame coded at `base_q_idx`: its deblocking filter
-/// (`loop_filter_params()`, AV1 5.9.11) and its CDEF (`cdef_params()`, 5.9.19). FFmpeg's
-/// derivation for its VA-API encoder (dad02dc2d7, which measured a 33 to 42% BD-rate gain on
-/// iHD over coding neither):
-///
-/// - deblocking: luma level `min((q - 32)^2 * 7 >> 12, 63)` (0 up to `q` 32), as the
-///   blocking to remove grows with the quantizer step, faster than linearly in `q`; chroma
-///   half of it, rounded up; sharpness 0, no mode or reference deltas.
-/// - CDEF: `cdef_bits` 2, damping `3 + q / 64`, and four candidates of primary strength
-///   `p = q / 32` and secondary strength code: `{p, 1}`, off, `{p / 2, 1}` and `{2p, 2}`, from
-///   which the encoder picks per 64x64 block. Luma and chroma take the same strengths: iHD
-///   refuses unequal ones on DG2. Below `q` 32 (`p` 0) CDEF stays off: one all-zero strength.
-///
-/// The secondary strengths are stored as this crate's parser stores them, the coded value
-/// with 3 read as 4; the candidates only use codes 1 and 2, which read as themselves.
-pub(crate) fn in_loop_filters(base_q_idx: u32) -> (LoopFilterParams, CdefParams) {
-    let q = base_q_idx.min(MAX_BASE_QINDEX);
-
-    let level = if q > 32 { (((q - 32) * (q - 32) * 7) >> 12).min(63) as u8 } else { 0 };
-    let chroma = (level + 1) >> 1;
-    let loop_filter = LoopFilterParams {
-        loop_filter_level: [level, level, chroma, chroma],
-        loop_filter_ref_deltas: DEFAULT_LOOP_FILTER_REF_DELTAS,
-        ..Default::default()
-    };
-
-    let mut cdef = CdefParams { cdef_damping: 3, ..Default::default() };
-    let pri = q >> 5;
-    if pri != 0 {
-        const CANDIDATES: usize = 4;
-        let candidates: [(u32, u32); CANDIDATES] = [(pri, 1), (0, 0), (pri >> 1, 1), (pri << 1, 2)];
-        cdef.cdef_damping = 3 + (q >> 6);
-        cdef.cdef_bits = CANDIDATES.ilog2();
-        for (i, (pri, sec)) in candidates.into_iter().enumerate() {
-            cdef.cdef_y_pri_strength[i] = pri;
-            cdef.cdef_uv_pri_strength[i] = pri;
-            cdef.cdef_y_sec_strength[i] = sec;
-            cdef.cdef_uv_sec_strength[i] = sec;
-        }
-    }
-
-    (loop_filter, cdef)
-}
+#[path = "filter.rs"]
+mod filter;
+pub(crate) use filter::in_loop_filters;
 
 /// One AV1 Annex A level row: the constraints a stream must satisfy to conform
 /// to `seq_level_idx` (Table A.1 sizes/rates + the §A.3 tier bitrates as
@@ -177,19 +137,9 @@ pub(crate) type LowDelayAV1<Picture, Reference> =
 
 impl<Picture, Reference> LowDelayAV1<Picture, Reference> {
     pub fn new(config: EncoderConfig, limit: u16) -> Self {
-        Self {
-            queue: Default::default(),
-            references: Default::default(),
-            counter: 0,
-            limit,
-            tunings: config.initial_tunings.clone(),
-            delegate: LowDelayAV1Delegate {
-                sequence: Self::create_sequence_header(&config),
-                config,
-            },
-            tunings_queue: Default::default(),
-            _phantom: Default::default(),
-        }
+        let tunings = config.initial_tunings.clone();
+        let sequence = Self::create_sequence_header(&config);
+        LowDelay::with_delegate(LowDelayAV1Delegate { sequence, config }, limit, tunings)
     }
 
     fn create_sequence_header(config: &EncoderConfig) -> SequenceHeaderObu {
@@ -337,10 +287,10 @@ impl<Picture, Reference> LowDelayAV1<Picture, Reference> {
 
         // Set the frame size in superblocks for the only tile
         let mut width_in_sbs_minus_1 = [0u32; MAX_TILE_COLS];
-        width_in_sbs_minus_1[0] = ((width + sb_size - 1) / sb_size) - 1;
+        width_in_sbs_minus_1[0] = width.div_ceil(sb_size) - 1;
 
         let mut height_in_sbs_minus_1 = [0u32; MAX_TILE_ROWS];
-        height_in_sbs_minus_1[0] = ((height + sb_size - 1) / sb_size) - 1;
+        height_in_sbs_minus_1[0] = height.div_ceil(sb_size) - 1;
 
         Ok(FrameHeaderObu {
             obu_header: ObuHeader {
@@ -464,7 +414,7 @@ impl<Picture, Reference> LowDelayDelegate<Picture, Reference, BackendRequest<Pic
         let mut frame = self.create_frame_header(FrameType::InterFrame)?;
 
         // Use previous frame as last frame reference
-        let references = [self.references.front().cloned(), None, None, None, None, None, None];
+        let references = [self.planned_ref_oldest(), None, None, None, None, None, None];
 
         let order_hint_mask = (1 << self.delegate.sequence.order_hint_bits) - 1;
         let mut ref_frame_ctrl_l0 = [ReferenceFrameType::Intra; REFS_PER_FRAME];
@@ -495,8 +445,6 @@ impl<Picture, Reference> LowDelayDelegate<Picture, Reference, BackendRequest<Pic
             tunings: self.tunings.clone(),
             coded_output,
         };
-
-        self.references.clear();
 
         Ok(request)
     }

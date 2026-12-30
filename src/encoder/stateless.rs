@@ -28,6 +28,8 @@ pub mod vp9;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]
+mod predictor_trace_tests;
+#[cfg(test)]
 mod sync_fault_tests;
 
 #[derive(Error, Debug)]
@@ -203,6 +205,12 @@ pub(super) trait Predictor<Picture, Reference, Request> {
 
     /// Force [`Predictor`] to pop at least one frame from internal queue and return a [`Request`]s
     fn drain(&mut self) -> EncodeResult<Vec<Request>>;
+
+    /// Notifies the predictor that `count` most-recently emitted requests were not submitted to
+    /// the backend (e.g. submission failed before pushing a `ReconPromise` onto `recon_queue`),
+    /// so their trailing pending-reconstruction slots must be popped to preserve FIFO alignment
+    /// with `recon_queue`.
+    fn cancel_pending_recons(&mut self, _count: usize) {}
 }
 
 /// Generic trait for stateless encoder backends
@@ -400,6 +408,24 @@ where
         }
     }
 
+    /// Submits every request in `requests` to the backend in order. If submission fails partway
+    /// through, cancels the failed and any remaining unexecuted requests' pending-reconstruction
+    /// entries in the predictor (and adjusts `predictor_frame_count` for unexecuted requests) so
+    /// the predictor stays in 1-to-1 FIFO alignment with `recon_queue`.
+    fn execute_requests(&mut self, requests: Vec<Request<Codec, Backend>>) -> EncodeResult<()> {
+        let mut iter = requests.into_iter();
+        while let Some(request) = iter.next() {
+            if let Err(err) = self.execute(request) {
+                let remaining = iter.len();
+                // `execute` already decremented `predictor_frame_count` for the failed request.
+                self.predictor_frame_count = self.predictor_frame_count.saturating_sub(remaining);
+                self.predictor.cancel_pending_recons(1 + remaining);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     /// Hands the predictor the reconstructed frames, those ready or each in turn where `mode`
     /// blocks, and submits the requests it makes for them.
     fn reconstruct(&mut self, mode: BlockingMode) -> EncodeResult<()> {
@@ -410,9 +436,7 @@ where
                 break;
             }
 
-            for request in requests {
-                self.execute(request)?;
-            }
+            self.execute_requests(requests)?;
         }
 
         Ok(())
@@ -449,9 +473,7 @@ where
                     return Err(EncodeError::InvalidInternalState);
                 }
 
-                for request in requests {
-                    self.execute(request)?;
-                }
+                self.execute_requests(requests)?;
             }
 
             self.poll_pending(BlockingMode::Blocking);
@@ -509,9 +531,7 @@ where
 
         // Ask predictor to decide on the next move and execute it
         let requests = self.predictor.new_frame(backend_pic, metadata)?;
-        for request in requests {
-            self.execute(request)?;
-        }
+        self.execute_requests(requests)?;
 
         Ok(())
     }

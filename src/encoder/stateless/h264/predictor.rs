@@ -53,6 +53,9 @@ pub(crate) struct LowDelayH264Delegate {
 
     /// Encoder config
     config: EncoderConfig,
+
+    #[cfg(test)]
+    pub(crate) fail_in_band_synthesis: bool,
 }
 
 pub(crate) type LowDelayH264<Picture, Reference> = LowDelay<
@@ -63,43 +66,38 @@ pub(crate) type LowDelayH264<Picture, Reference> = LowDelay<
 >;
 
 impl<Picture, Reference> LowDelayH264<Picture, Reference> {
-    pub(super) fn new(config: EncoderConfig, limit: u16) -> Self {
-        Self {
-            queue: Default::default(),
-            references: Default::default(),
-            counter: 0,
-            limit,
-            tunings: config.initial_tunings.clone(),
-            delegate: LowDelayH264Delegate {
+    pub(crate) fn new(config: EncoderConfig, limit: u16) -> Self {
+        let tunings = config.initial_tunings.clone();
+        LowDelay::with_delegate(
+            LowDelayH264Delegate {
                 emit_parameter_sets: config.emit_parameter_sets,
                 config,
                 pps_changed: false,
                 next_idr_pic_id: 0,
                 sps: None,
                 pps: None,
+                #[cfg(test)]
+                fail_in_band_synthesis: false,
             },
-            tunings_queue: Default::default(),
-            _phantom: Default::default(),
-        }
+            limit,
+            tunings,
+        )
     }
 
-    /// Starts a coded video sequence: its SPS and PPS, from the current tunings. Its IDR states
-    /// both.
-    fn new_sequence(&mut self) {
-        trace!("beginning new sequence");
+    /// Builds a candidate SPS and PPS for a new coded video sequence from the current tunings
+    /// without mutating delegate state yet.
+    fn build_sequence(&self) -> (Rc<Sps>, Rc<Pps>) {
         let sps = build_sps(&self.delegate.config, self.limit, &self.tunings);
         let pps = build_pps(&self.delegate.config, &sps, &self.tunings);
-        self.delegate.sps = Some(sps);
-        self.delegate.pps = Some(pps);
-        self.delegate.pps_changed = false;
+        (sps, pps)
     }
 
-    /// The current picture's DPB entry. Every frame is a short-term reference. `frame_num` counts
-    /// the frames since the IDR, modulo `MaxFrameNum` (H.264 7.4.3); the POC counts their fields,
-    /// two a frame, from 0 at the IDR (8.2.1.1).
-    fn current_dpb_meta(&self, sps: &Sps) -> DpbEntryMeta {
+    /// DPB metadata for `count` frames since the IDR. Every frame is a short-term reference.
+    /// `frame_num` counts the frames since the IDR, modulo `MaxFrameNum` (H.264 7.4.3); the POC
+    /// counts their fields, two a frame, from 0 at the IDR (8.2.1.1).
+    fn dpb_meta_for_count(sps: &Sps, count: usize) -> DpbEntryMeta {
         // Below the GOP length, a `u16`, so the POC fits as well.
-        let count = self.counter as u32;
+        let count = count as u32;
         DpbEntryMeta {
             poc: (count * 2) as i32,
             frame_num: count & (sps.max_frame_num() - 1),
@@ -108,12 +106,12 @@ impl<Picture, Reference> LowDelayH264<Picture, Reference> {
     }
 
     /// The parameter sets the next access unit opens with: both on an IDR, else the PPS when it
-    /// changed since an access unit last stated it.
-    fn take_parameter_sets(&mut self, idr: bool) -> ParameterSets {
-        let pps_changed = std::mem::take(&mut self.delegate.pps_changed);
+    /// changed since an access unit last stated it. Does not clear `pps_changed` until the caller
+    /// commits after synthesis succeeds.
+    fn peek_parameter_sets(&self, idr: bool) -> ParameterSets {
         if idr {
             ParameterSets::SpsAndPps
-        } else if pps_changed {
+        } else if self.delegate.pps_changed {
             ParameterSets::Pps
         } else {
             ParameterSets::None
@@ -128,6 +126,10 @@ impl<Picture, Reference> LowDelayH264<Picture, Reference> {
         sps: &Sps,
         pps: &Pps,
     ) -> EncodeResult<Vec<u8>> {
+        #[cfg(test)]
+        if self.delegate.fail_in_band_synthesis {
+            return Err(EncodeError::InvalidInternalState);
+        }
         let mut out = Vec::new();
         if self.delegate.emit_parameter_sets {
             if parameter_sets.sps() {
@@ -226,23 +228,21 @@ impl<Picture, Reference>
     ) -> EncodeResult<BackendRequest<Picture, Reference>> {
         // A user `force_keyframe` (the FrameMetadata flag) is promoted to a true
         // IDR with a GOP reset — a seekable sync sample (fresh sequence, NAL 5,
-        // frame_num/poc = 0), not a mid-stream non-IDR I-frame. The shared
-        // predictor already cleared the reference list for this frame.
+        // frame_num/poc = 0), not a mid-stream non-IDR I-frame.
         let idr = idr || input_meta.force_keyframe;
-        if idr {
-            // Begin new sequence and start with an IDR (I frame, no references).
-            self.new_sequence();
-            // GOP reset: an IDR must carry frame_num = 0 / poc = 0. Rewind the
-            // predictor's GOP counter so this frame is frame 0 of the new sequence
-            // (the shared predictor increments it back to 1 after this request), so
-            // the next natural IDR is a full `limit` frames away.
-            self.counter = 0;
-        }
 
-        let sps = self.delegate.sps.clone().ok_or(EncodeError::InvalidInternalState)?;
-        let pps = self.delegate.pps.clone().ok_or(EncodeError::InvalidInternalState)?;
+        // Build candidate parameter sets and synthesize any in-band NALUs BEFORE mutating
+        // `self.counter`, `next_idr_pic_id`, `pps_changed`, or `sps`/`pps` so failure leaves
+        // predictor state untouched.
+        let (sps, pps) = if idr {
+            self.build_sequence()
+        } else {
+            let sps = self.delegate.sps.clone().ok_or(EncodeError::InvalidInternalState)?;
+            let pps = self.delegate.pps.clone().ok_or(EncodeError::InvalidInternalState)?;
+            (sps, pps)
+        };
 
-        let dpb_meta = self.current_dpb_meta(&sps);
+        let dpb_meta = Self::dpb_meta_for_count(&sps, if idr { 0 } else { self.counter });
         let mut header = SliceHeaderBuilder::new(&pps)
             .slice_type(SliceType::I)
             .first_mb_in_slice(0)
@@ -251,11 +251,24 @@ impl<Picture, Reference>
         header.frame_num = dpb_meta.frame_num as u16;
         if idr {
             header.idr_pic_id = self.delegate.next_idr_pic_id;
-            self.delegate.next_idr_pic_id = self.delegate.next_idr_pic_id.wrapping_add(1);
         }
 
-        let parameter_sets = self.take_parameter_sets(idr);
+        let parameter_sets = self.peek_parameter_sets(idr);
         let coded_output = self.in_band_parameter_sets(parameter_sets, &sps, &pps)?;
+
+        // All fallible steps succeeded; commit sequence, counter, and IDR ID mutations atomically.
+        if idr {
+            trace!("beginning new sequence");
+            self.delegate.sps = Some(Rc::clone(&sps));
+            self.delegate.pps = Some(Rc::clone(&pps));
+            // GOP reset: an IDR must carry frame_num = 0 / poc = 0. Rewind the
+            // predictor's GOP counter so this frame is frame 0 of the new sequence
+            // (the shared predictor increments it back to 1 after this request), so
+            // the next natural IDR is a full `limit` frames away.
+            self.counter = 0;
+            self.delegate.next_idr_pic_id = self.delegate.next_idr_pic_id.wrapping_add(1);
+        }
+        self.delegate.pps_changed = false;
 
         let num_macroblocks = (sps.pic_width_in_mbs_minus1 as usize + 1)
             * (sps.pic_height_in_map_units_minus1 as usize + 1);
@@ -293,17 +306,12 @@ impl<Picture, Reference>
         input: Picture,
         input_meta: FrameMetadata,
     ) -> EncodeResult<BackendRequest<Picture, Reference>> {
-        let mut ref_list_0 = vec![];
-
-        // Use all avaiable reference frames in DPB. Their number is limited by the parameter
-        for reference in self.references.iter().rev() {
-            ref_list_0.push(Rc::clone(reference));
-        }
+        let ref_list_0 = self.planned_refs_all();
 
         let sps = self.delegate.sps.clone().ok_or(EncodeError::InvalidInternalState)?;
         let pps = self.delegate.pps.clone().ok_or(EncodeError::InvalidInternalState)?;
 
-        let dpb_meta = self.current_dpb_meta(&sps);
+        let dpb_meta = Self::dpb_meta_for_count(&sps, self.counter);
         let mut header = SliceHeaderBuilder::new(&pps)
             .slice_type(SliceType::P)
             .first_mb_in_slice(0)
@@ -311,8 +319,10 @@ impl<Picture, Reference>
             .build();
         header.frame_num = dpb_meta.frame_num as u16;
 
-        let parameter_sets = self.take_parameter_sets(false);
+        let parameter_sets = self.peek_parameter_sets(false);
         let coded_output = self.in_band_parameter_sets(parameter_sets, &sps, &pps)?;
+
+        self.delegate.pps_changed = false;
 
         let num_macroblocks = (sps.pic_width_in_mbs_minus1 as usize + 1)
             * (sps.pic_height_in_map_units_minus1 as usize + 1);
@@ -340,8 +350,6 @@ impl<Picture, Reference>
 
             coded_output,
         };
-
-        self.references.clear();
 
         Ok(request)
     }
@@ -379,4 +387,96 @@ impl<Picture, Reference>
 /// The POC as the slice header states it, modulo `MaxPicOrderCntLsb` (H.264 7.4.3).
 fn pic_order_cnt_lsb(sps: &Sps, dpb_meta: &DpbEntryMeta) -> u16 {
     (dpb_meta.poc as u32 & (sps.max_pic_order_cnt_lsb() - 1)) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::stateless::Predictor;
+    use crate::encoder::PredictionStructure;
+    use crate::Fourcc;
+    use crate::FrameLayout;
+    use crate::Resolution;
+
+    fn test_meta(timestamp: u64, force_keyframe: bool) -> FrameMetadata {
+        FrameMetadata {
+            timestamp,
+            layout: FrameLayout {
+                format: (Fourcc::from(b"NV12"), 0),
+                size: Resolution { width: 1280, height: 720 },
+                planes: vec![],
+            },
+            force_keyframe,
+        }
+    }
+
+    #[test]
+    fn failed_request_keyframe_preserves_h264_state_and_references() {
+        let cfg = EncoderConfig {
+            resolution: Resolution { width: 1280, height: 720 },
+            profile: Profile::High,
+            level: Level::L4,
+            pred_structure: PredictionStructure::LowDelay { limit: 30 },
+            initial_tunings: Tunings::default(),
+            color: None,
+            emit_parameter_sets: true,
+            cabac: true,
+            transform_8x8: true,
+        };
+        let mut pred: LowDelayH264<u64, u64> = LowDelayH264::new(cfg, 30);
+
+        // Emit and reconstruct initial IDR (frame 0).
+        let r0 = pred.new_frame(0, test_meta(0, false)).unwrap();
+        assert_eq!(r0.len(), 1);
+        assert!(pred
+            .reconstructed(DpbEntry { recon_pic: 100, meta: r0[0].dpb_meta.clone() })
+            .unwrap()
+            .is_empty());
+
+        // Apply a quality-bounds tune so `pps_changed` becomes true before the failed keyframe.
+        let tuned = Tunings { min_quality: 15, max_quality: 35, ..Default::default() };
+        pred.apply_tunings(&tuned).unwrap();
+        pred.tunings = tuned;
+        assert!(pred.delegate.pps_changed);
+
+        let orig_sps = Rc::clone(pred.delegate.sps.as_ref().unwrap());
+        let orig_pps = Rc::clone(pred.delegate.pps.as_ref().unwrap());
+        assert_eq!(pred.counter, 1);
+        assert_eq!(pred.frame_ordinal, 1);
+        assert_eq!(pred.delegate.next_idr_pic_id, 1);
+        assert_eq!(pred.slot_refs[0].as_ref().map(|r| r.recon_pic), Some(100));
+
+        // Fail `in_band_parameter_sets` during a forced IDR: every piece of H.264 delegate state
+        // and LowDelay state must remain untouched.
+        pred.delegate.fail_in_band_synthesis = true;
+        let err = match pred.new_frame(1, test_meta(1, true)) {
+            Err(err) => err,
+            Ok(_) => panic!("expected forced IDR synthesis to fail"),
+        };
+        assert!(matches!(err, EncodeError::InvalidInternalState));
+
+        assert_eq!(pred.counter, 1, "counter must not be reset to 0 on failed IDR");
+        assert_eq!(pred.frame_ordinal, 1, "frame_ordinal must not advance on failed IDR");
+        assert_eq!(pred.delegate.next_idr_pic_id, 1, "next_idr_pic_id must not advance");
+        assert!(pred.delegate.pps_changed, "pps_changed must not be cleared");
+        assert!(Rc::ptr_eq(pred.delegate.sps.as_ref().unwrap(), &orig_sps));
+        assert!(Rc::ptr_eq(pred.delegate.pps.as_ref().unwrap(), &orig_pps));
+        assert_eq!(pred.slot_refs[0].as_ref().map(|r| r.recon_pic), Some(100));
+        assert_eq!(pred.references.len(), 1);
+        assert!(pred.pending_store_slots.is_empty());
+
+        // Clear fault and submit a normal P-frame: must encode cleanly off frame 0 with the
+        // preserved counter, PPS-changed flag, SPS, and reference.
+        pred.delegate.fail_in_band_synthesis = false;
+        let r2 = pred.new_frame(2, test_meta(2, false)).unwrap();
+        assert_eq!(r2.len(), 1);
+        assert!(!r2[0].is_idr);
+        assert_eq!(r2[0].dpb_meta.frame_num, 1);
+        assert_eq!(r2[0].dpb_meta.poc, 2);
+        assert_eq!(r2[0].parameter_sets, ParameterSets::Pps);
+        assert_eq!(r2[0].ref_list_0.len(), 1);
+        assert_eq!(r2[0].ref_list_0[0].recon_pic, 100);
+        assert!(Rc::ptr_eq(&r2[0].sps, &orig_sps));
+        assert!(Rc::ptr_eq(&r2[0].pps, &orig_pps));
+    }
 }

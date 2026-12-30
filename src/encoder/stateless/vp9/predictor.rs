@@ -13,6 +13,7 @@ use crate::encoder::stateless::predictor::LowDelay;
 use crate::encoder::stateless::predictor::LowDelayDelegate;
 use crate::encoder::stateless::vp9::ReferenceUse;
 use crate::encoder::stateless::EncodeResult;
+use crate::encoder::EncodeError;
 use crate::encoder::FrameMetadata;
 use crate::encoder::RateControl;
 use crate::encoder::Tunings;
@@ -29,16 +30,8 @@ pub(crate) type LowDelayVP9<Picture, Reference> =
 
 impl<Picture, Reference> LowDelayVP9<Picture, Reference> {
     pub(super) fn new(config: EncoderConfig, limit: u16) -> Self {
-        Self {
-            queue: Default::default(),
-            references: Default::default(),
-            counter: 0,
-            limit,
-            tunings: config.initial_tunings.clone(),
-            delegate: LowDelayVP9Delegate { config },
-            tunings_queue: Default::default(),
-            _phantom: Default::default(),
-        }
+        let tunings = config.initial_tunings.clone();
+        LowDelay::with_delegate(LowDelayVP9Delegate { config }, limit, tunings)
     }
 
     fn create_frame_header(&mut self, frame_type: FrameType) -> Header {
@@ -110,7 +103,7 @@ impl<Picture, Reference> LowDelayDelegate<Picture, Reference, BackendRequest<Pic
     ) -> EncodeResult<BackendRequest<Picture, Reference>> {
         log::trace!("Requested interframe timestamp={}", input_meta.timestamp);
 
-        let ref_frame = self.references.pop_front().unwrap();
+        let ref_frame = self.planned_ref_oldest().ok_or(EncodeError::InvalidInternalState)?;
 
         let request = BackendRequest {
             header: self.create_frame_header(FrameType::InterFrame),
@@ -122,8 +115,6 @@ impl<Picture, Reference> LowDelayDelegate<Picture, Reference, BackendRequest<Pic
             tunings: self.tunings.clone(),
             coded_output: Vec::new(),
         };
-
-        self.references.clear();
 
         Ok(request)
     }

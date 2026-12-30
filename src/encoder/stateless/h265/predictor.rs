@@ -411,23 +411,19 @@ pub(crate) type LowDelayH265<Picture, Reference> = LowDelay<
 >;
 
 impl<Picture, Reference> LowDelayH265<Picture, Reference> {
-    pub(super) fn new(config: EncoderConfig, limit: u16) -> Self {
-        Self {
-            queue: Default::default(),
-            references: Default::default(),
-            counter: 0,
-            limit,
-            tunings: config.initial_tunings.clone(),
-            delegate: LowDelayH265Delegate {
+    pub(crate) fn new(config: EncoderConfig, limit: u16) -> Self {
+        let tunings = config.initial_tunings.clone();
+        LowDelay::with_delegate(
+            LowDelayH265Delegate {
                 config,
                 vps: None,
                 sps: None,
                 pps: None,
                 poc_base: 0,
             },
-            tunings_queue: Default::default(),
-            _phantom: Default::default(),
-        }
+            limit,
+            tunings,
+        )
     }
 
     fn new_sequence(&mut self) {
@@ -529,8 +525,7 @@ impl<Picture, Reference>
         let pps = self.delegate.pps.clone().ok_or(EncodeError::InvalidInternalState)?;
 
         // LowDelay P: reference the single most-recently reconstructed frame.
-        let reference =
-            self.references.back().cloned().ok_or(EncodeError::InvalidInternalState)?;
+        let reference = self.planned_ref_newest().ok_or(EncodeError::InvalidInternalState)?;
         // POC relative to the current CVS's IDR (see `poc_base`). Within a CVS the
         // counter is always >= poc_base (a wrap to counter 0 takes the keyframe
         // path), so this cannot underflow.
@@ -581,8 +576,6 @@ impl<Picture, Reference>
 
         // A single reference per P frame: the next frame references only this one
         // once it has been reconstructed.
-        self.references.clear();
-
         Ok(request)
     }
 
