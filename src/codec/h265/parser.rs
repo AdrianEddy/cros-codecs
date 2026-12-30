@@ -21,9 +21,9 @@ use crate::codec::h264::parser::Rect;
 // Given the max VPS id.
 const MAX_VPS_COUNT: usize = 16;
 // Given the max SPS id.
-const MAX_SPS_COUNT: usize = 16;
+pub(crate) const MAX_SPS_COUNT: usize = 16;
 // Given the max PPS id.
-const MAX_PPS_COUNT: usize = 64;
+pub(crate) const MAX_PPS_COUNT: usize = 64;
 // 7.4.7.1
 const MAX_REF_IDX_ACTIVE: u32 = 15;
 // A.4.1 b) and c): pic_width_in_luma_samples and pic_height_in_luma_samples are
@@ -2340,7 +2340,8 @@ impl Parser {
         let header = &nalu.header;
         let hdr_len = header.len();
         // Skip the header
-        let mut r = BitReader::new(&data[hdr_len..], true);
+        let payload = data.get(hdr_len..).ok_or_else(|| "NALU shorter than header".to_string())?;
+        let mut r = BitReader::new(payload, true);
 
         let mut vps = Vps {
             video_parameter_set_id: r.read_bits(4)?,
@@ -2457,11 +2458,11 @@ impl Parser {
 
         vps.extension_flag = r.read_bit()?;
 
-        if self.active_vpses.keys().len() >= MAX_VPS_COUNT {
+        let key = vps.video_parameter_set_id;
+        if !self.active_vpses.contains_key(&key) && self.active_vpses.len() >= MAX_VPS_COUNT {
             return Err("Broken data: Number of active VPSs > MAX_VPS_COUNT".into());
         }
 
-        let key = vps.video_parameter_set_id;
         let vps = Rc::new(vps);
         self.active_vpses.remove(&key);
         Ok(self.active_vpses.entry(key).or_insert(vps))
@@ -3230,7 +3231,8 @@ impl Parser {
         let header = &nalu.header;
         let hdr_len = header.len();
         // Skip the header
-        let mut r = BitReader::new(&data[hdr_len..], true);
+        let payload = data.get(hdr_len..).ok_or_else(|| "NALU shorter than header".to_string())?;
+        let mut r = BitReader::new(payload, true);
 
         let video_parameter_set_id = r.read_bits(4)?;
 
@@ -3468,11 +3470,11 @@ impl Parser {
             nalu.size
         );
 
-        if self.active_spses.keys().len() >= MAX_SPS_COUNT {
+        let key = sps.seq_parameter_set_id;
+        if !self.active_spses.contains_key(&key) && self.active_spses.len() >= MAX_SPS_COUNT {
             return Err("Broken data: Number of active SPSs > MAX_SPS_COUNT".into());
         }
 
-        let key = sps.seq_parameter_set_id;
         let sps = Rc::new(sps);
         self.active_spses.remove(&key);
         Ok(self.active_spses.entry(key).or_insert(sps))
@@ -3580,6 +3582,27 @@ impl Parser {
         Ok(())
     }
 
+    /// Reads `(pps_pic_parameter_set_id, pps_seq_parameter_set_id)` from a PPS NAL unit without
+    /// requiring the referenced SPS to be parsed yet.
+    pub fn pps_ids(nalu: &Nalu) -> Result<(u8, u8), String> {
+        if !matches!(nalu.header.type_, NaluType::PpsNut) {
+            return Err(format!(
+                "Invalid NALU type, expected {:?}, got {:?}",
+                NaluType::PpsNut,
+                nalu.header.type_
+            ));
+        }
+
+        let data = nalu.as_ref();
+        let hdr_len = nalu.header.len();
+        let payload = data.get(hdr_len..).ok_or_else(|| "NALU shorter than header".to_string())?;
+        let mut r = BitReader::new(payload, true);
+
+        let pic_parameter_set_id: u8 = r.read_ue_max(MAX_PPS_COUNT as u32 - 1)?;
+        let seq_parameter_set_id: u8 = r.read_ue_max(MAX_SPS_COUNT as u32 - 1)?;
+        Ok((pic_parameter_set_id, seq_parameter_set_id))
+    }
+
     /// Parse a PPS NALU.
     pub fn parse_pps(&mut self, nalu: &Nalu) -> Result<&Pps, String> {
         if !matches!(nalu.header.type_, NaluType::PpsNut) {
@@ -3594,7 +3617,8 @@ impl Parser {
         let header = &nalu.header;
         let hdr_len = header.len();
         // Skip the header
-        let mut r = BitReader::new(&data[hdr_len..], true);
+        let payload = data.get(hdr_len..).ok_or_else(|| "NALU shorter than header".to_string())?;
+        let mut r = BitReader::new(payload, true);
 
         let pic_parameter_set_id = r.read_ue_max(MAX_PPS_COUNT as u32 - 1)?;
         let seq_parameter_set_id = r.read_ue_max(MAX_SPS_COUNT as u32 - 1)?;
@@ -3795,11 +3819,11 @@ impl Parser {
 
         log::debug!("Parsed PPS({}), NAL size was {}", pps.pic_parameter_set_id, nalu.size);
 
-        if self.active_ppses.keys().len() >= MAX_PPS_COUNT {
+        let key = pps.pic_parameter_set_id;
+        if !self.active_ppses.contains_key(&key) && self.active_ppses.len() >= MAX_PPS_COUNT {
             return Err("Broken Data: number of active PPSs > MAX_PPS_COUNT".into());
         }
 
-        let key = pps.pic_parameter_set_id;
         let pps = Rc::new(pps);
         self.active_ppses.remove(&key);
         Ok(self.active_ppses.entry(key).or_insert(pps))
@@ -3973,7 +3997,8 @@ impl Parser {
         let nalu_header = &nalu.header;
         let hdr_len = nalu_header.len();
         // Skip the header
-        let mut r = BitReader::new(&data[hdr_len..], true);
+        let payload = data.get(hdr_len..).ok_or_else(|| "NALU shorter than header".to_string())?;
+        let mut r = BitReader::new(payload, true);
 
         let mut hdr =
             SliceHeader { first_slice_segment_in_pic_flag: r.read_bit()?, ..Default::default() };

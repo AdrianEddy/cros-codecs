@@ -50,6 +50,10 @@ pub struct DpbEntry<T> {
     pub decoded_frame: Option<T>,
     /// Whether the picture is still waiting to be bumped and displayed.
     needed_for_output: bool,
+    /// Set once an inferred frame (`pic.nonexisting`) shows one of the three signs of being a
+    /// lost picture; from then on any slice whose reference lists hold it reports
+    /// `MissingRef::Inferred { frame_num }`.
+    pub(crate) lost: bool,
 }
 
 impl<T> DpbEntry<T> {
@@ -237,7 +241,7 @@ impl<T: Clone> Dpb<T> {
     }
 
     /// Find a short term reference picture with the given `pic_num` value.
-    fn find_short_term_with_pic_num_pos(&self, pic_num: i32) -> Option<usize> {
+    pub(crate) fn find_short_term_with_pic_num_pos(&self, pic_num: i32) -> Option<usize> {
         let position = self
             .pictures()
             .position(|p| matches!(p.reference(), Reference::ShortTerm) && p.pic_num == pic_num);
@@ -255,7 +259,10 @@ impl<T: Clone> Dpb<T> {
 
     /// Find a long term reference picture with the given `long_term_pic_num`
     /// value.
-    fn find_long_term_with_long_term_pic_num_pos(&self, long_term_pic_num: u32) -> Option<usize> {
+    pub(crate) fn find_long_term_with_long_term_pic_num_pos(
+        &self,
+        long_term_pic_num: u32,
+    ) -> Option<usize> {
         let position = self.pictures().position(|p| {
             matches!(p.reference(), Reference::LongTerm) && p.long_term_pic_num == long_term_pic_num
         });
@@ -310,6 +317,7 @@ impl<T: Clone> Dpb<T> {
             reference: handle.clone(),
             decoded_frame: handle,
             needed_for_output,
+            lost: false,
         });
 
         Ok(())
@@ -581,33 +589,42 @@ impl<T: Clone> Dpb<T> {
         Ok(())
     }
 
-    pub fn mmco_op_3(
+    fn mmco_op_3_inner(
         &mut self,
         pic: &PictureData,
         marking: &RefPicMarkingInner,
+        allow_missing: bool,
     ) -> Result<(), MmcoError> {
         let pic_num_x = pic.pic_num - (marking.difference_of_pic_nums_minus1 as i32 + 1);
+        let long_term_frame_idx = marking.long_term_frame_idx;
 
-        log::debug!("MMCO op 3 for pic_num_x {}", pic_num_x);
+        log::debug!("MMCO op 3 (allow_missing={allow_missing}) for pic_num_x {}", pic_num_x);
         log::trace!("Dpb state before MMCO=3: {:#?}", self);
 
-        let to_mark_as_long_pos =
-            self.find_short_term_with_pic_num_pos(pic_num_x).ok_or(MmcoError::NoShortTermPic)?;
-        let to_mark_as_long = &self.entries[to_mark_as_long_pos].pic;
+        let to_mark_as_long_pos = match self.find_short_term_with_pic_num_pos(pic_num_x) {
+            Some(pos) => {
+                if !allow_missing {
+                    let target = self.entries[pos].pic.borrow();
+                    if !matches!(target.reference(), Reference::ShortTerm) {
+                        return Err(MmcoError::ExpectedMarked);
+                    }
+                    if target.nonexisting {
+                        return Err(MmcoError::ExpectedExisting);
+                    }
+                }
+                Some(pos)
+            }
+            None if allow_missing => None,
+            None => return Err(MmcoError::NoShortTermPic),
+        };
 
-        if !matches!(to_mark_as_long.borrow().reference(), Reference::ShortTerm) {
-            return Err(MmcoError::ExpectedMarked);
-        }
-
-        if to_mark_as_long.borrow().nonexisting {
-            return Err(MmcoError::ExpectedExisting);
-        }
-
-        let to_mark_as_long_ptr = to_mark_as_long.as_ptr();
-        let to_mark_as_long_other_field_ptr =
-            to_mark_as_long.borrow().other_field().map(|f| f.as_ptr());
-
-        let long_term_frame_idx = marking.long_term_frame_idx;
+        let (to_mark_as_long_ptr, to_mark_as_long_other_field_ptr) = match to_mark_as_long_pos {
+            Some(pos) => {
+                let target = &self.entries[pos].pic;
+                (Some(target.as_ptr()), target.borrow().other_field().map(|f| f.as_ptr()))
+            }
+            None => (None, None),
+        };
 
         for mut picture in self.pictures_mut() {
             let long_already_assigned = matches!(picture.reference(), Reference::LongTerm)
@@ -641,22 +658,32 @@ impl<T: Clone> Dpb<T> {
                 // part of a complementary field pair that includes
                 // the picture specified by picNumX, that field is
                 // marked as "unused for reference".
-                let reference_field_is_not_part_of_pic_x = match picture.other_field() {
-                    None => true,
-                    Some(other_field) => {
-                        // Check that the fields do not reference one another.
-                        !std::ptr::eq(other_field.as_ptr(), to_mark_as_long_ptr)
-                            && to_mark_as_long_other_field_ptr
-                                .map(|p| !std::ptr::eq(p, &(*picture)))
-                                .unwrap_or(true)
-                    }
-                };
+                let reference_field_is_not_part_of_pic_x =
+                    match (picture.other_field(), to_mark_as_long_ptr) {
+                        (_, None) => true,
+                        (None, Some(_)) => true,
+                        (Some(other_field), Some(target_ptr)) => {
+                            // Check that the fields do not reference one another.
+                            !std::ptr::eq(other_field.as_ptr(), target_ptr)
+                                && to_mark_as_long_other_field_ptr
+                                    .map(|p| !std::ptr::eq(p, &(*picture)))
+                                    .unwrap_or(true)
+                        }
+                    };
 
                 if reference_field_is_not_part_of_pic_x {
                     picture.set_reference(Reference::None, false);
                     break;
                 }
             }
+        }
+
+        let Some(to_mark_as_long_pos) = to_mark_as_long_pos else {
+            return Ok(());
+        };
+
+        if allow_missing && self.entries[to_mark_as_long_pos].pic.borrow().nonexisting {
+            self.mark_lost(to_mark_as_long_pos);
         }
 
         let is_frame = matches!(pic.field, Field::Frame);
@@ -678,6 +705,66 @@ impl<T: Clone> Dpb<T> {
         }
 
         Ok(())
+    }
+
+    pub fn mmco_op_3(
+        &mut self,
+        pic: &PictureData,
+        marking: &RefPicMarkingInner,
+    ) -> Result<(), MmcoError> {
+        self.mmco_op_3_inner(pic, marking, false)
+    }
+
+    /// Mark the DPB entry at `pos` (and its complementary field if part of a field pair) as a
+    /// lost inferred frame.
+    pub(crate) fn mark_lost(&mut self, pos: usize) {
+        self.entries[pos].lost = true;
+        let other = self.entries[pos].pic.borrow().other_field();
+        if let Some(other) = other {
+            if let Some(entry) = self.entries.iter_mut().find(|e| Rc::ptr_eq(&e.pic, &other)) {
+                entry.lost = true;
+            }
+        }
+    }
+
+    /// Find the active reference DPB entry with a live handle whose POC is nearest to
+    /// `cur_pic.pic_order_cnt`.
+    pub(crate) fn find_nearest_poc_live_pos(&self, cur_pic: &PictureData) -> Option<usize> {
+        let cur_poc = i64::from(cur_pic.pic_order_cnt);
+        let prefer_frame = matches!(cur_pic.field, Field::Frame);
+        let best = |filter_second: bool| {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    if entry.reference.is_none() {
+                        return false;
+                    }
+                    let pic = entry.pic.borrow();
+                    pic.is_ref() && (!filter_second || !pic.is_second_field())
+                })
+                .min_by_key(|(_, entry)| i64::from(entry.pic.borrow().pic_order_cnt).abs_diff(cur_poc))
+                .map(|(i, _)| i)
+        };
+        if prefer_frame {
+            best(true).or_else(|| best(false))
+        } else {
+            best(false)
+        }
+    }
+
+    /// MMCO operation 3 for backends that keep failed pictures:
+    /// - Frees any frame or field pair currently occupying `long_term_frame_idx` (H.264 8.2.5.4.3)
+    ///   even when `pic_num_x` is missing from the DPB, returning `Ok(())` so a later reference to
+    ///   that index sees a missing long-term picture rather than the stale former occupant.
+    /// - When `pic_num_x` names an inferred frame (`nonexisting`), marks it `lost` (sign 2) and
+    ///   carries out the long-term assignment so it occupies `long_term_frame_idx`.
+    pub(crate) fn mmco_op_3_allow_missing(
+        &mut self,
+        pic: &PictureData,
+        marking: &RefPicMarkingInner,
+    ) -> Result<(), MmcoError> {
+        self.mmco_op_3_inner(pic, marking, true)
     }
 
     /// Returns the new `max_long_term_frame_idx`.
@@ -914,6 +1001,7 @@ impl<T: Clone> Dpb<T> {
     fn init_ref_field_pic_list<'a>(
         mut field: Field,
         reference_type: Reference,
+        include_nonexisting: bool,
         ref_frame_list: &mut DpbPicRefList<'a, T>,
         ref_pic_list: &mut DpbPicRefList<'a, T>,
     ) {
@@ -923,7 +1011,8 @@ impl<T: Clone> Dpb<T> {
         // refFrameListX(Short|Long)Term is inserted into RefPicListX.
         ref_frame_list.retain(|h| {
             let p = h.pic.borrow();
-            let skip = p.nonexisting || *p.reference() != reference_type;
+            let skip =
+                (!include_nonexisting && p.nonexisting) || *p.reference() != reference_type;
             !skip
         });
 
@@ -946,7 +1035,7 @@ impl<T: Clone> Dpb<T> {
 
     /// 8.2.4.2.1 Initialization process for the reference picture list for P
     /// and SP slices in frames
-    fn build_ref_pic_list_p(&self) -> DpbPicRefList<T> {
+    fn build_ref_pic_list_p(&self) -> DpbPicRefList<'_, T> {
         let mut ref_pic_list_p0: Vec<_> =
             self.short_term_refs_iter().filter(|h| !h.pic.borrow().is_second_field()).collect();
 
@@ -966,7 +1055,11 @@ impl<T: Clone> Dpb<T> {
 
     /// 8.2.4.2.2 Initialization process for the reference picture list for P
     /// and SP slices in fields
-    fn build_ref_field_pic_list_p(&self, cur_pic: &PictureData) -> DpbPicRefList<T> {
+    fn build_ref_field_pic_list_p(
+        &self,
+        cur_pic: &PictureData,
+        include_nonexisting: bool,
+    ) -> DpbPicRefList<'_, T> {
         let mut ref_pic_list_p0 = vec![];
 
         let mut ref_frame_list_0_short_term: Vec<_> = self.short_term_refs_iter().collect();
@@ -979,12 +1072,14 @@ impl<T: Clone> Dpb<T> {
         Self::init_ref_field_pic_list(
             cur_pic.field,
             Reference::ShortTerm,
+            include_nonexisting,
             &mut ref_frame_list_0_short_term,
             &mut ref_pic_list_p0,
         );
         Self::init_ref_field_pic_list(
             cur_pic.field,
             Reference::LongTerm,
+            include_nonexisting,
             &mut ref_frame_list_long_term,
             &mut ref_pic_list_p0,
         );
@@ -997,7 +1092,10 @@ impl<T: Clone> Dpb<T> {
 
     // 8.2.4.2.3 Initialization process for reference picture lists for B slices
     // in frames
-    fn build_ref_pic_list_b(&self, cur_pic: &PictureData) -> (DpbPicRefList<T>, DpbPicRefList<T>) {
+    fn build_ref_pic_list_b(
+        &self,
+        cur_pic: &PictureData,
+    ) -> (DpbPicRefList<'_, T>, DpbPicRefList<'_, T>) {
         let mut short_term_refs: Vec<_> =
             self.short_term_refs_iter().filter(|h| !h.pic.borrow().is_second_field()).collect();
 
@@ -1031,7 +1129,6 @@ impl<T: Clone> Dpb<T> {
 
         let mut long_term_refs: Vec<_> = self
             .long_term_refs_iter()
-            .filter(|h| !h.pic.borrow().nonexisting)
             .filter(|h| !h.pic.borrow().is_second_field())
             .collect();
         Self::sort_long_term_pic_num_ascending(&mut long_term_refs);
@@ -1077,7 +1174,8 @@ impl<T: Clone> Dpb<T> {
     fn build_ref_field_pic_list_b(
         &self,
         cur_pic: &PictureData,
-    ) -> (DpbPicRefList<T>, DpbPicRefList<T>) {
+        include_nonexisting: bool,
+    ) -> (DpbPicRefList<'_, T>, DpbPicRefList<'_, T>) {
         let mut ref_pic_list_b0 = vec![];
         let mut ref_pic_list_b1 = vec![];
         let mut ref_frame_list_0_short_term = vec![];
@@ -1147,8 +1245,10 @@ impl<T: Clone> Dpb<T> {
         // field is included into the list refFrameListLongTerm. A reference
         // entry in which only one field is marked as "used for long-term
         // reference" is included into the list refFrameListLongTerm
-        let mut ref_frame_list_long_term: Vec<_> =
-            self.long_term_refs_iter().filter(|h| !h.pic.borrow().nonexisting).collect();
+        let mut ref_frame_list_long_term: Vec<_> = self
+            .long_term_refs_iter()
+            .filter(|h| include_nonexisting || !h.pic.borrow().nonexisting)
+            .collect();
 
         Self::sort_long_term_frame_idx_ascending(&mut ref_frame_list_long_term);
 
@@ -1164,12 +1264,14 @@ impl<T: Clone> Dpb<T> {
         Self::init_ref_field_pic_list(
             field,
             Reference::ShortTerm,
+            include_nonexisting,
             &mut ref_frame_list_0_short_term,
             &mut ref_pic_list_b0,
         );
         Self::init_ref_field_pic_list(
             field,
             Reference::LongTerm,
+            include_nonexisting,
             &mut ref_frame_list_long_term,
             &mut ref_pic_list_b0,
         );
@@ -1177,12 +1279,14 @@ impl<T: Clone> Dpb<T> {
         Self::init_ref_field_pic_list(
             field,
             Reference::ShortTerm,
+            include_nonexisting,
             &mut ref_frame_list_1_short_term,
             &mut ref_pic_list_b1,
         );
         Self::init_ref_field_pic_list(
             field,
             Reference::LongTerm,
+            include_nonexisting,
             &mut ref_frame_list_long_term,
             &mut ref_pic_list_b1,
         );
@@ -1201,16 +1305,19 @@ impl<T: Clone> Dpb<T> {
         (ref_pic_list_b0, ref_pic_list_b1)
     }
 
-    /// Returns the lists of reference pictures for `pic`.
-    pub fn build_ref_pic_lists(&self, pic: &PictureData) -> ReferencePicLists {
-        let num_refs = self.pictures().filter(|p| p.is_ref() && !p.nonexisting).count();
-
+    fn build_ref_pic_lists_inner(
+        &self,
+        pic: &PictureData,
+        include_nonexisting: bool,
+    ) -> ReferencePicLists {
         // 8.2.4.2.1 ~ 8.2.4.2.4: When this process is invoked, there shall be
         // at least one reference frame or complementary reference field pair
         // that is currently marked as "used for reference" (i.e., as "used for
         // short-term reference" or "used for long-term reference") and is not
-        // marked as "non-existing".
-        if num_refs == 0 {
+        // marked as "non-existing". When `include_nonexisting` is true, inferred
+        // (non-existing) reference frames are allowed so callers that keep failed
+        // pictures can still detect lost references.
+        if !self.pictures().any(|p| p.is_ref() && (include_nonexisting || !p.nonexisting)) {
             return Default::default();
         }
 
@@ -1218,7 +1325,10 @@ impl<T: Clone> Dpb<T> {
             if matches!(pic.field, Field::Frame) {
                 (self.build_ref_pic_list_p(), self.build_ref_pic_list_b(pic))
             } else {
-                (self.build_ref_field_pic_list_p(pic), self.build_ref_field_pic_list_b(pic))
+                (
+                    self.build_ref_field_pic_list_p(pic, include_nonexisting),
+                    self.build_ref_field_pic_list_b(pic, include_nonexisting),
+                )
             };
 
         let dpb_start = self.entries.as_ptr();
@@ -1235,6 +1345,21 @@ impl<T: Clone> Dpb<T> {
             ref_pic_list_b0: refs_to_index(ref_pic_list_b0),
             ref_pic_list_b1: refs_to_index(ref_pic_list_b1),
         }
+    }
+
+    /// Returns the lists of reference pictures for `pic`.
+    pub fn build_ref_pic_lists(&self, pic: &PictureData) -> ReferencePicLists {
+        self.build_ref_pic_lists_inner(pic, false)
+    }
+
+    /// Build initial reference picture lists even when every reference in the DPB is an inferred
+    /// (non-existing) frame, so backends with `keeps_failed_pictures()` can detect sign 3 and
+    /// report `MissingRef::Inferred`.
+    pub(crate) fn build_ref_pic_lists_with_nonexisting(
+        &self,
+        pic: &PictureData,
+    ) -> ReferencePicLists {
+        self.build_ref_pic_lists_inner(pic, true)
     }
 }
 

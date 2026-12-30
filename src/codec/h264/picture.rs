@@ -298,7 +298,7 @@ impl PictureData {
     }
 
     pub fn pic_num_f(&self, max_pic_num: i32) -> i32 {
-        if !matches!(self.reference(), Reference::LongTerm) {
+        if matches!(self.reference(), Reference::ShortTerm) {
             self.pic_num
         } else {
             max_pic_num
@@ -420,3 +420,26 @@ impl std::fmt::Debug for PictureData {
 #[cfg(test)]
 #[path = "split_frame_tests.rs"]
 mod split_frame_tests;
+
+#[cfg(test)]
+mod pic_num_f_tests {
+    use super::PictureData;
+    use super::Reference;
+
+    #[test]
+    fn pic_num_f_matches_h264_8_2_4_3_1() {
+        const MAX_PIC_NUM: i32 = 16;
+
+        let mut pic = PictureData::default();
+        pic.pic_num = 5;
+
+        pic.set_reference(Reference::ShortTerm, false);
+        assert_eq!(pic.pic_num_f(MAX_PIC_NUM), 5);
+
+        pic.set_reference(Reference::LongTerm, false);
+        assert_eq!(pic.pic_num_f(MAX_PIC_NUM), MAX_PIC_NUM);
+
+        pic.set_reference(Reference::None, false);
+        assert_eq!(pic.pic_num_f(MAX_PIC_NUM), MAX_PIC_NUM);
+    }
+}

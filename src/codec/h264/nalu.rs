@@ -71,7 +71,9 @@ where
             } // Whatever data is left must be part of the current NALU
         };
 
-        while next_nalu_offset > 0 && cursor.get_ref()[nalu_offset + next_nalu_offset - 1] == 00 {
+        while next_nalu_offset > hdr.len()
+            && cursor.get_ref()[nalu_offset + next_nalu_offset - 1] == 00
+        {
             // Discard trailing_zero_8bits
             next_nalu_offset -= 1;
         }
@@ -114,5 +116,62 @@ where
 impl<'a, U> AsRef<[u8]> for Nalu<'a, U> {
     fn as_ref(&self) -> &[u8] {
         &self.data[self.offset..self.offset + self.size]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::io::Read;
+    use std::io::Seek;
+    use std::io::SeekFrom;
+
+    use super::Header;
+    use super::Nalu;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FixedHeader<const N: usize>([u8; N]);
+
+    impl<const N: usize> Header for FixedHeader<N> {
+        fn parse<T: AsRef<[u8]>>(cursor: &mut Cursor<T>) -> Result<Self, String> {
+            let mut buf = [0u8; N];
+            cursor.read_exact(&mut buf).map_err(|_| String::from("Broken Data"))?;
+            cursor
+                .seek(SeekFrom::Current(-(N as i64)))
+                .map_err(|err| err.to_string())?;
+            Ok(Self(buf))
+        }
+
+        fn is_end(&self) -> bool {
+            false
+        }
+
+        fn len(&self) -> usize {
+            N
+        }
+    }
+
+    #[test]
+    fn trailing_zero_strip_does_not_shrink_below_header_len() {
+        // 2-byte header whose second byte is 0x00 (e.g. short HEVC-like NALU [0x44, 0x00]).
+        let stream = [0x00, 0x00, 0x01, 0x44, 0x00];
+        let mut cursor = Cursor::new(&stream[..]);
+        let nalu = Nalu::<FixedHeader<2>>::next(&mut cursor).expect("short 2-byte NALU");
+        assert_eq!(nalu.size, 2);
+        assert_eq!(nalu.as_ref(), &[0x44, 0x00]);
+
+        // Extra trailing_zero_8bits beyond hdr.len() are stripped, stopping at hdr.len().
+        let padded = [0x00, 0x00, 0x01, 0x44, 0x00, 0x00, 0x00];
+        let mut cursor = Cursor::new(&padded[..]);
+        let nalu = Nalu::<FixedHeader<2>>::next(&mut cursor).expect("padded 2-byte NALU");
+        assert_eq!(nalu.size, 2);
+        assert_eq!(nalu.as_ref(), &[0x44, 0x00]);
+
+        // 1-byte header that is itself 0x00 must not shrink to size 0.
+        let one_byte = [0x00, 0x00, 0x01, 0x00];
+        let mut cursor = Cursor::new(&one_byte[..]);
+        let nalu = Nalu::<FixedHeader<1>>::next(&mut cursor).expect("1-byte NALU");
+        assert_eq!(nalu.size, 1);
+        assert_eq!(nalu.as_ref(), &[0x00]);
     }
 }

@@ -94,6 +94,10 @@ pub trait StatelessAV1DecoderBackend:
     /// for all tiles.
     fn submit_picture(&mut self, picture: Self::Picture) -> StatelessBackendResult<Self::Handle>;
 
+    /// A part of the picture can't be read. Nothing of it will be submitted; `submit_picture`
+    /// still follows and returns a failed handle.
+    fn fail_picture(&mut self, _picture: &mut Self::Picture, _why: &str) {}
+
     /// Called when a `show_existing_frame` triggers a reference-frame-store refresh
     /// — its shown frame is a `KEY_FRAME`, so `refresh_frame_flags == allFrames` and
     /// [`submit_frame`](StatelessDecoder::submit_frame) rotates every
@@ -159,6 +163,21 @@ pub struct AV1DecoderState<H: DecodedHandle, P> {
     /// The picture of the highest layer so far in a temporal unit that has not had
     /// `highest_spatial_layer` yet: the one to output if the unit ends without it.
     lower_layer: Option<H>,
+
+    /// Set once a tile group of the picture in progress failed (when `keeps_failed_pictures()` is
+    /// `true`), so remaining tile groups of that picture are skipped.
+    skip_tiles: bool,
+}
+
+#[cfg(test)]
+impl<H: DecodedHandle, P> AV1DecoderState<H, P> {
+    pub(super) fn clear_reference_frames(&mut self) {
+        self.reference_frames = Default::default();
+    }
+
+    pub(super) fn reference_frames(&self) -> &[Option<H>; NUM_REF_FRAMES] {
+        &self.reference_frames
+    }
 }
 
 impl<H, P> Default for AV1DecoderState<H, P>
@@ -175,6 +194,7 @@ where
             frame_count: Default::default(),
             highest_spatial_layer: Default::default(),
             lower_layer: Default::default(),
+            skip_tiles: false,
         }
     }
 }
@@ -205,21 +225,28 @@ where
         if !frame_known {
             self.lost_references = ALL_REFERENCES;
         }
+        self.skip_tiles = false;
         self.parser.abandon_frame();
     }
 
     /// The error for a unit the parser refused with `why`. A header after a lost frame is read
     /// against what the parser keeps of the frame before that one, and may be refused for it.
-    fn refused(&self, why: String) -> DecodeError {
-        match self.lost_references {
-            0 => DecodeError::ParseFrameError(why),
-            _ => DecodeError::LostReferences(anyhow!(why)),
+    /// When `report_as_lost` is `true`, the refusal is reported directly as `LostReferences`.
+    fn refused(&self, why: String, report_as_lost: bool) -> DecodeError {
+        if report_as_lost || self.lost_references != 0 {
+            DecodeError::LostReferences(anyhow!(why))
+        } else {
+            DecodeError::ParseFrameError(why)
         }
     }
 
     /// Refuse the frame of `header` if it shows or refers to a lost one, or to none at all: a new
     /// sequence that does not start with a key frame leaves the decoder without any.
-    fn check_references(&self, header: &FrameHeaderObu) -> Result<(), DecodeError> {
+    fn check_references(
+        &self,
+        header: &FrameHeaderObu,
+        keeps_failed_pictures: bool,
+    ) -> Result<(), DecodeError> {
         let used = if header.show_existing_frame {
             1 << header.frame_to_show_map_idx
         } else if header.frame_is_intra {
@@ -233,11 +260,14 @@ where
                 "the frame uses reference slots {lost:#010b}, whose frames were not decoded"
             )));
         }
-        let mut held = self.reference_frames.iter().enumerate().filter(|(_, held)| held.is_some());
-        if !held.any(|(slot, _)| used & 1 << slot != 0) {
-            return Err(DecodeError::LostReferences(anyhow!(
-                "the frame uses reference slots {used:#010b}, which hold no frame"
-            )));
+        if !keeps_failed_pictures {
+            let mut held =
+                self.reference_frames.iter().enumerate().filter(|(_, held)| held.is_some());
+            if !held.any(|(slot, _)| used & 1 << slot != 0) {
+                return Err(DecodeError::LostReferences(anyhow!(
+                    "the frame uses reference slots {used:#010b}, which hold no frame"
+                )));
+            }
         }
         Ok(())
     }
@@ -272,15 +302,21 @@ where
     ) -> Result<(), DecodeError> {
         log::debug!("Processing frame {} with timestamp {}", self.codec.frame_count, timestamp);
 
+        let keeps_failed = self.backend.keeps_failed_pictures();
         self.codec
-            .check_references(&frame_header)
+            .check_references(&frame_header, keeps_failed)
             .inspect_err(|_| self.codec.lose_frame(&frame_header))?;
 
         if frame_header.show_existing_frame {
-            let ref_frame = self.codec.reference_frames
-                [frame_header.frame_to_show_map_idx as usize]
-                .as_ref()
-                .ok_or(anyhow!("Broken stream: no reference picture to display"))?;
+            let Some(ref_frame) =
+                self.codec.reference_frames[frame_header.frame_to_show_map_idx as usize].as_ref()
+            else {
+                if keeps_failed {
+                    // Empty slot: no error, no picture, no slot changes.
+                    return Ok(());
+                }
+                return Err(anyhow!("Broken stream: no reference picture to display").into());
+            };
             // The picture comes out under this temporal unit's timestamp, not under
             // the one of the unit that decoded it.
             self.codec.current_pic = Some(CurrentPicState::ShowExistingFrame {
@@ -318,20 +354,29 @@ where
         Ok(())
     }
 
-    fn decode_tile_group(&mut self, tile_group: TileGroupObu) -> anyhow::Result<()> {
+    fn decode_tile_group(&mut self, tile_group: TileGroupObu) -> Result<(), DecodeError> {
         let picture = match self.codec.current_pic.as_mut() {
             Some(CurrentPicState::RegularFrame { backend_picture, .. }) => backend_picture,
             Some(CurrentPicState::ShowExistingFrame { .. }) => {
-                return Err(anyhow!("Broken stream: cannot decode a tile group for a frame with show_existing_frame set"));
+                return Err(DecodeError::DecoderError(anyhow!(
+                    "Broken stream: cannot decode a tile group for a frame with show_existing_frame set"
+                )));
             }
             None => {
-                return Err(anyhow!(
-                "Broken stream: cannot decode a tile group without first decoding a frame header"
-            ))
+                return Err(DecodeError::DecoderError(anyhow!(
+                    "Broken stream: cannot decode a tile group without first decoding a frame header"
+                )));
             }
         };
 
-        self.backend.decode_tile_group(picture, tile_group)?;
+        if let Err(err) = self.backend.decode_tile_group(picture, tile_group) {
+            if let Some(CurrentPicState::RegularFrame { header, .. }) =
+                self.codec.current_pic.take()
+            {
+                self.codec.lose_frame(&header);
+            }
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -349,7 +394,7 @@ where
         Ok(())
     }
 
-    fn submit_frame(&mut self, timestamp: u64) -> anyhow::Result<()> {
+    fn submit_frame(&mut self, timestamp: u64) -> Result<(), DecodeError> {
         log::debug!("Finishing frame {} with timestamp: {}", self.codec.frame_count, timestamp);
 
         let picture = self.codec.current_pic.take();
@@ -365,7 +410,7 @@ where
                 (handle, header)
             }
             Some(CurrentPicState::ShowExistingFrame { header, handle }) => (handle, header),
-            None => return Err(anyhow!("Broken stream: no picture to submit")),
+            None => return Err(anyhow!("Broken stream: no picture to submit").into()),
         };
 
         let update_refs = if header.show_existing_frame {
@@ -421,9 +466,66 @@ where
         Ok(())
     }
 
+    /// Fail the picture in progress immediately, skip remaining tiles of the frame, and submit
+    /// the failed picture so its handle enters refreshed slots.
+    fn fail_and_submit_current_pic(&mut self, timestamp: u64, why: &str) -> Result<(), DecodeError> {
+        if let Some(CurrentPicState::RegularFrame { backend_picture, .. }) =
+            self.codec.current_pic.as_mut()
+        {
+            self.backend.fail_picture(backend_picture, why);
+        }
+        self.codec.skip_tiles = true;
+        self.codec.parser.finish_frame();
+        if self.codec.current_pic.is_some() {
+            self.submit_frame(timestamp)?;
+        }
+        Ok(())
+    }
+
+    /// Handle an incomplete picture in progress whose remaining tiles never arrived:
+    /// - under `keeps_failed`, fail and submit a failed handle once;
+    /// - otherwise, drop the incomplete picture and mark its refreshed slots lost.
+    fn fail_incomplete_current_pic(
+        &mut self,
+        timestamp: u64,
+        keeps_failed: bool,
+        why: &str,
+    ) -> Result<(), DecodeError> {
+        if keeps_failed {
+            self.fail_and_submit_current_pic(timestamp, why)?;
+        } else {
+            self.codec.drop_unit(true);
+        }
+        Ok(())
+    }
+
+    /// Submit a complete picture once its last tile has arrived, or fail/drop an incomplete
+    /// picture if the temporal unit ended before its last tile.
+    fn finish_or_submit_pic(
+        &mut self,
+        timestamp: u64,
+        last_of_unit: bool,
+        keeps_failed: bool,
+    ) -> Result<(), DecodeError> {
+        if self.codec.current_pic.is_none() {
+            return Ok(());
+        }
+        if !self.codec.parser.is_in_frame() {
+            self.submit_frame(timestamp)?;
+        } else if last_of_unit {
+            self.fail_incomplete_current_pic(
+                timestamp,
+                keeps_failed,
+                "Broken stream: temporal unit ended before the frame's last tile",
+            )?;
+        }
+        Ok(())
+    }
+
     /// The temporal unit is over: output the highest layer it had, if that is not the highest of
     /// the operating point, which was output when it came (7.18.1).
     fn end_temporal_unit(&mut self) {
+        self.codec.skip_tiles = false;
         if let Some(handle) = self.codec.lower_layer.take() {
             self.ready_queue.push(handle);
         }
@@ -462,14 +564,24 @@ where
                 }
 
                 DecodingState::Reset => {
+                    if self
+                        .codec
+                        .parser
+                        .show_existing_frame_slot(&obu)
+                        .map_err(DecodeError::ParseFrameError)?
+                        .is_some()
+                    {
+                        return Ok(());
+                    }
+
                     let mut parser = self.codec.parser.clone();
 
                     let is_key_frame = match obu.header.obu_type {
                         ObuType::Frame | ObuType::FrameHeader => {
                             let fh = parser
                                 .parse_frame_header_obu(&obu)
-                                .map_err(|err| DecodeError::ParseFrameError(err))?;
-                            fh.frame_type == FrameType::KeyFrame
+                                .map_err(DecodeError::ParseFrameError)?;
+                            !fh.show_existing_frame && fh.frame_type == FrameType::KeyFrame
                         }
                         _ => false,
                     };
@@ -486,7 +598,90 @@ where
 
         /* We are in `Decoding` state if we reached here */
 
-        match self.codec.parser.parse_obu(obu).map_err(|err| DecodeError::ParseFrameError(err))? {
+        if obu.header.obu_type == ObuType::TileGroup && self.codec.skip_tiles {
+            return Ok(());
+        }
+
+        let keeps_failed = self.backend.keeps_failed_pictures();
+
+        if keeps_failed {
+            if let Some(slot) = self
+                .codec
+                .parser
+                .show_existing_frame_slot(&obu)
+                .map_err(DecodeError::ParseFrameError)?
+            {
+                if self.codec.reference_frames[slot].is_none()
+                    && (self.codec.lost_references & (1 << slot)) == 0
+                {
+                    self.codec.skip_tiles = false;
+                    // Empty slot: no error, no picture, no slot changes.
+                    return Ok(());
+                }
+            }
+        }
+
+        if keeps_failed && obu.header.obu_type == ObuType::Frame {
+            self.codec.skip_tiles = false;
+            if self.codec.parser.is_in_frame() {
+                return Err(DecodeError::ParseFrameError(
+                    "Broken stream: a frame OBU before the last tile of the frame before".into(),
+                ));
+            }
+            let frame_header = self
+                .codec
+                .parser
+                .parse_frame_header_obu(&obu)
+                .map_err(DecodeError::ParseFrameError)?;
+            let header_bytes = frame_header.header_bytes;
+            self.decode_frame_header(frame_header, timestamp, alloc_cb)?;
+            match self.codec.parser.parse_tile_group_after_header(obu, header_bytes) {
+                Ok(tile_group) => {
+                    if let Err(err) = self.decode_tile_group(tile_group) {
+                        if matches!(err, DecodeError::BackendError(_)) {
+                            return Err(err);
+                        }
+                        self.fail_and_submit_current_pic(timestamp, &err.to_string())?;
+                        return Ok(());
+                    }
+                }
+                Err(why) => {
+                    self.fail_and_submit_current_pic(timestamp, &why)?;
+                    return Ok(());
+                }
+            }
+            return self.finish_or_submit_pic(timestamp, last_of_unit, keeps_failed);
+        }
+
+        if keeps_failed && obu.header.obu_type == ObuType::TileGroup {
+            match self.codec.parser.parse_obu(obu) {
+                Ok(ParsedObu::TileGroup(tile_group)) => {
+                    if let Err(err) = self.decode_tile_group(tile_group) {
+                        if matches!(err, DecodeError::BackendError(_)) {
+                            return Err(err);
+                        }
+                        self.fail_and_submit_current_pic(timestamp, &err.to_string())?;
+                        return Ok(());
+                    }
+                    return self.finish_or_submit_pic(timestamp, last_of_unit, keeps_failed);
+                }
+                Err(why)
+                    if matches!(self.codec.current_pic, Some(CurrentPicState::RegularFrame { .. })) =>
+                {
+                    self.fail_and_submit_current_pic(timestamp, &why)?;
+                    return Ok(());
+                }
+                Err(why) => {
+                    return Err(DecodeError::ParseFrameError(why));
+                }
+                _ => unreachable!("parse_obu on TileGroup returns TileGroup"),
+            }
+        }
+
+        let was_in_frame = self.codec.parser.is_in_frame();
+        let parsed = self.codec.parser.parse_obu(obu).map_err(DecodeError::ParseFrameError)?;
+
+        match parsed {
             ParsedObu::SequenceHeader(sequence) => {
                 // The sequence in force is the one awaiting the client's confirmation, if any.
                 let stream_info = match &self.decoding_state {
@@ -540,11 +735,10 @@ where
                 }
             }
             ParsedObu::FrameHeader(frame_header) => {
-                if self.codec.current_pic.is_some() {
-                    /* a frame whose last tiles did not come */
-                    self.submit_frame(timestamp)?;
+                self.codec.skip_tiles = false;
+                if !(was_in_frame && self.codec.current_pic.is_some()) {
+                    self.decode_frame_header(frame_header, timestamp, alloc_cb)?;
                 }
-                self.decode_frame_header(frame_header, timestamp, alloc_cb)?;
             }
             ParsedObu::TileGroup(tile_group) => {
                 self.decode_tile_group(tile_group)?;
@@ -553,9 +747,13 @@ where
                 self.decode_frame(frame, timestamp, alloc_cb)?;
             }
             ParsedObu::TemporalDelimiter => {
+                self.codec.skip_tiles = false;
                 if self.codec.current_pic.is_some() {
-                    /* a frame whose last tiles did not come */
-                    self.submit_frame(timestamp)?;
+                    self.fail_incomplete_current_pic(
+                        timestamp,
+                        keeps_failed,
+                        "Broken stream: temporal delimiter before the frame's last tile",
+                    )?;
                 }
                 self.end_temporal_unit();
             }
@@ -570,14 +768,9 @@ where
         }
 
         /* Submit a frame with its last tile, as we need to update the DPB and the reference info
-         * state *before* parsing the next frame's header. One whose last tiles do not come ends
-         * with its temporal unit. */
-        let frame_ended = last_of_unit || !self.codec.parser.is_in_frame();
-        if frame_ended && self.codec.current_pic.is_some() {
-            self.submit_frame(timestamp)?;
-        }
-
-        Ok(())
+         * state *before* parsing the next frame's header. One whose last tiles do not come is
+         * failed or dropped at the end of its temporal unit, never committed as valid. */
+        self.finish_or_submit_pic(timestamp, last_of_unit, keeps_failed)
     }
 }
 
@@ -601,23 +794,25 @@ where
             <<B as StatelessDecoderBackend>::Handle as DecodedHandle>::Frame,
         >,
     ) -> Result<usize, DecodeError> {
+        let keeps_failed = self.backend.keeps_failed_pictures();
         let position = self.codec.parser.position();
         let (obu_length, obu) = match self.codec.parser.read_obu(bitstream) {
             Ok(ObuAction::Process(obu)) => (obu.bytes_used, Some(obu)),
             // This OBU should be dropped.
             Ok(ObuAction::Drop(length)) => (length as usize, None),
             Err(why) => {
-                let refused = self.codec.refused(why);
+                let refused = self.codec.refused(why, keeps_failed);
                 self.codec.drop_unit(false);
                 self.end_temporal_unit();
                 return Err(refused);
             }
         };
         let last_of_unit = bitstream.len() == obu_length;
+        let obu_type = obu.as_ref().map(|o| o.header.obu_type);
 
         let processed = match obu {
             Some(obu) => self.process_obu(timestamp, obu, last_of_unit, alloc_cb),
-            None => Ok(()),
+            None => self.finish_or_submit_pic(timestamp, last_of_unit, keeps_failed),
         };
         match processed {
             Ok(()) => {
@@ -632,7 +827,8 @@ where
                 Err(e)
             }
             Err(DecodeError::ParseFrameError(why)) => {
-                let refused = self.codec.refused(why);
+                let is_seq_hdr = matches!(obu_type, Some(ObuType::SequenceHeader));
+                let refused = self.codec.refused(why, keeps_failed && !is_seq_hdr);
                 self.codec.drop_unit(false);
                 self.end_temporal_unit();
                 Err(refused)
@@ -651,6 +847,7 @@ where
         self.codec.reference_frames = Default::default();
         self.codec.lost_references = 0;
         self.codec.current_pic = None;
+        self.codec.skip_tiles = false;
         self.codec.parser.abandon_frame();
         self.decoding_state = DecodingState::Reset;
 

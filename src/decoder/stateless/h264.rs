@@ -9,7 +9,7 @@ mod frame_num_gap_tests;
 #[cfg(test)]
 mod leading_picture_tests;
 #[cfg(test)]
-mod list_command_tests;
+pub(super) mod list_command_tests;
 #[cfg(test)]
 mod mvc_tests;
 #[cfg(test)]
@@ -20,6 +20,8 @@ mod pic_order_cnt_tests;
 mod pic_order_cnt_type_0_tests;
 #[cfg(test)]
 mod pic_order_cnt_type_2_tests;
+#[cfg(test)]
+mod recovery_edge_case_tests;
 #[cfg(test)]
 mod restart_order_count_tests;
 #[cfg(feature = "v4l2")]
@@ -37,12 +39,12 @@ use std::rc::Rc;
 
 use anyhow::anyhow;
 use anyhow::Context;
+use arrayvec::ArrayVec;
 use log::debug;
 use thiserror::Error;
 
 use crate::codec::h264::dpb::Dpb;
 use crate::codec::h264::dpb::DpbEntry;
-use crate::codec::h264::dpb::DpbPicRefList;
 use crate::codec::h264::dpb::MmcoError;
 use crate::codec::h264::dpb::ReferencePicLists;
 use crate::codec::h264::parser::MaxLongTermFrameIdx;
@@ -94,6 +96,16 @@ pub fn get_raster_from_zigzag_4x4(src: [u8; 16], dst: &mut [u8; 16]) {
     for i in 0..16 {
         dst[ZIGZAG_4X4[i]] = src[i];
     }
+}
+
+/// Which reference is missing. The first two have the number by which the picture's own commands
+/// name it (H.264 8.2.4.1): in a frame `FrameNumWrap` and `LongTermFrameIdx`, in a field twice
+/// that, plus 1 for a field of the same parity.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MissingRef {
+    ShortTerm { pic_num: i32 },
+    LongTerm { long_term_pic_num: u32 },
+    Inferred { frame_num: u32 },
 }
 
 /// Stateless backend methods specific to H.264.
@@ -152,6 +164,15 @@ pub trait StatelessH264DecoderBackend:
     /// This call will assign the ownership of the BackendHandle to the Picture
     /// and then assign the ownership of the Picture to the Handle.
     fn submit_picture(&mut self, picture: Self::Picture) -> StatelessBackendResult<Self::Handle>;
+
+    /// A part of the picture can't be read. Nothing of it will be submitted; `submit_picture`
+    /// still follows and returns a failed handle.
+    fn fail_picture(&mut self, _picture: &mut Self::Picture, _why: &str) {}
+
+    /// A list of the picture names a reference that isn't there, or holds a frame inferred for a
+    /// gap that has turned out to be a lost picture. One call for each, before the `decode_slice`
+    /// of the slice whose list it is. Several slices may repeat one; the caller keeps each once.
+    fn missing_reference(&mut self, _picture: &mut Self::Picture, _which: MissingRef) {}
 }
 
 /// Keeps track of the last values seen for negotiation purposes.
@@ -283,13 +304,6 @@ impl PrevPicInfo {
         self.has_mmco_5 = pic.has_mmco_5;
         self.frame_num_offset = pic.frame_num_offset;
     }
-}
-
-/// Corresponds to RefPicList0 and RefPicList1 in the specification. Computed for every slice,
-/// points to the pictures in the DPB.
-struct RefPicLists<'a, T> {
-    ref_pic_list0: DpbPicRefList<'a, T>,
-    ref_pic_list1: DpbPicRefList<'a, T>,
 }
 
 /// Used to track that first_mb_in_slice increases monotonically.
@@ -659,16 +673,24 @@ where
 
     // 8.2.4.3.1 Modification process of reference picture lists for short-term
     // reference pictures
+    fn push_missing(missing: &mut Vec<MissingRef>, which: MissingRef) {
+        if !missing.contains(&which) {
+            missing.push(which);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn short_term_pic_list_modification<'a>(
+    fn short_term_pic_list_modification(
         cur_pic: &PictureData,
-        dpb: &'a Dpb<H>,
-        ref_pic_list_x: &mut DpbPicRefList<'a, H>,
+        dpb: &mut Dpb<H>,
+        ref_pic_list_x: &mut ArrayVec<usize, 33>,
         num_ref_idx_lx_active_minus1: u8,
         max_pic_num: i32,
         rplm: &RefPicListModification,
         pic_num_lx_pred: &mut i32,
         ref_idx_lx: &mut usize,
+        keeps_failed_pictures: bool,
+        missing: &mut Vec<MissingRef>,
     ) -> anyhow::Result<()> {
         let pic_num_lx_no_wrap;
         let abs_diff_pic_num = rplm.abs_diff_pic_num_minus1 as i32 + 1;
@@ -701,27 +723,50 @@ where
             pic_num_lx_no_wrap
         };
 
-        // A frame inferred for a gap in frame_num is never named, unless the picture was lost
-        // (8.2.5.2, NOTE 4).
-        let handle = dpb
-            .find_short_term_with_pic_num(pic_num_lx)
-            .filter(|handle| !handle.pic.borrow().nonexisting)
-            .with_context(|| format!("No ShortTerm reference found with pic_num {}", pic_num_lx))?;
+        let max_len = usize::from(num_ref_idx_lx_active_minus1) + 1;
+        let found = dpb.find_short_term_with_pic_num_pos(pic_num_lx);
 
-        if *ref_idx_lx >= ref_pic_list_x.len() {
+        let entry_pos = match found {
+            Some(pos) if !dpb.entries()[pos].pic.borrow().nonexisting => Some(pos),
+            Some(pos) if keeps_failed_pictures => {
+                // Sign 1: a list modification command names an inferred frame.
+                dpb.mark_lost(pos);
+                Some(pos)
+            }
+            None if keeps_failed_pictures => {
+                Self::push_missing(missing, MissingRef::ShortTerm { pic_num: pic_num_lx });
+                dpb.find_nearest_poc_live_pos(cur_pic)
+            }
+            _ => {
+                anyhow::bail!("No ShortTerm reference found with pic_num {}", pic_num_lx);
+            }
+        };
+
+        let Some(entry_pos) = entry_pos else {
+            // No live active reference exists in the DPB to substitute, so nothing is inserted
+            // and `*ref_idx_lx` is intentionally left unchanged for any subsequent command.
+            return Ok(());
+        };
+
+        if keeps_failed_pictures {
+            if *ref_idx_lx >= max_len || *ref_idx_lx > ref_pic_list_x.len() {
+                anyhow::bail!("invalid ref_idx_lx index");
+            }
+        } else if *ref_idx_lx >= ref_pic_list_x.len() {
             anyhow::bail!("invalid ref_idx_lx index");
         }
-        ref_pic_list_x.insert(*ref_idx_lx, handle);
+
+        ref_pic_list_x.insert(*ref_idx_lx, entry_pos);
         *ref_idx_lx += 1;
 
         let mut nidx = *ref_idx_lx;
 
-        for cidx in *ref_idx_lx..=usize::from(num_ref_idx_lx_active_minus1) + 1 {
+        for cidx in *ref_idx_lx..=max_len {
             if cidx == ref_pic_list_x.len() {
                 break;
             }
 
-            let target = &ref_pic_list_x[cidx].pic;
+            let target = &dpb.entries()[ref_pic_list_x[cidx]].pic;
 
             if target.borrow().pic_num_f(max_pic_num) != pic_num_lx {
                 ref_pic_list_x[nidx] = ref_pic_list_x[cidx];
@@ -729,62 +774,104 @@ where
             }
         }
 
-        while ref_pic_list_x.len() > (usize::from(num_ref_idx_lx_active_minus1) + 1) {
-            ref_pic_list_x.pop();
+        if keeps_failed_pictures {
+            ref_pic_list_x.truncate(nidx.min(max_len));
+        } else {
+            while ref_pic_list_x.len() > max_len {
+                ref_pic_list_x.pop();
+            }
         }
 
         Ok(())
     }
 
-    fn long_term_pic_list_modification<'a>(
-        dpb: &'a Dpb<H>,
-        ref_pic_list_x: &mut DpbPicRefList<'a, H>,
+    #[allow(clippy::too_many_arguments)]
+    fn long_term_pic_list_modification(
+        cur_pic: &PictureData,
+        dpb: &mut Dpb<H>,
+        ref_pic_list_x: &mut ArrayVec<usize, 33>,
         num_ref_idx_lx_active_minus1: u8,
         max_long_term_frame_idx: MaxLongTermFrameIdx,
         rplm: &RefPicListModification,
         ref_idx_lx: &mut usize,
+        keeps_failed_pictures: bool,
+        missing: &mut Vec<MissingRef>,
     ) -> anyhow::Result<()> {
         let long_term_pic_num = rplm.long_term_pic_num;
+        let max_len = usize::from(num_ref_idx_lx_active_minus1) + 1;
+        let found = dpb.find_long_term_with_long_term_pic_num_pos(long_term_pic_num);
 
-        let handle =
-            dpb.find_long_term_with_long_term_pic_num(long_term_pic_num).with_context(|| {
-                format!("No LongTerm reference found with long_term_pic_num {}", long_term_pic_num)
-            })?;
+        let entry_pos = match found {
+            Some(pos) if !dpb.entries()[pos].pic.borrow().nonexisting => Some(pos),
+            Some(pos) if keeps_failed_pictures => {
+                // Sign 1: a list modification command names an inferred frame (now long-term).
+                dpb.mark_lost(pos);
+                Some(pos)
+            }
+            None if keeps_failed_pictures => {
+                Self::push_missing(missing, MissingRef::LongTerm { long_term_pic_num });
+                dpb.find_nearest_poc_live_pos(cur_pic)
+            }
+            _ => {
+                anyhow::bail!(
+                    "No LongTerm reference found with long_term_pic_num {}",
+                    long_term_pic_num
+                );
+            }
+        };
 
-        if *ref_idx_lx >= ref_pic_list_x.len() {
+        let Some(entry_pos) = entry_pos else {
+            // No live active reference exists in the DPB to substitute, so nothing is inserted
+            // and `*ref_idx_lx` is intentionally left unchanged for any subsequent command.
+            return Ok(());
+        };
+
+        if keeps_failed_pictures {
+            if *ref_idx_lx >= max_len || *ref_idx_lx > ref_pic_list_x.len() {
+                anyhow::bail!("invalid ref_idx_lx index");
+            }
+        } else if *ref_idx_lx >= ref_pic_list_x.len() {
             anyhow::bail!("invalid ref_idx_lx index");
         }
-        ref_pic_list_x.insert(*ref_idx_lx, handle);
+
+        ref_pic_list_x.insert(*ref_idx_lx, entry_pos);
         *ref_idx_lx += 1;
 
         let mut nidx = *ref_idx_lx;
 
-        for cidx in *ref_idx_lx..=usize::from(num_ref_idx_lx_active_minus1) + 1 {
+        for cidx in *ref_idx_lx..=max_len {
             if cidx == ref_pic_list_x.len() {
                 break;
             }
 
-            let target = &ref_pic_list_x[cidx].pic;
+            let target = &dpb.entries()[ref_pic_list_x[cidx]].pic;
+
             if target.borrow().long_term_pic_num_f(max_long_term_frame_idx) != long_term_pic_num {
                 ref_pic_list_x[nidx] = ref_pic_list_x[cidx];
                 nidx += 1;
             }
         }
 
-        while ref_pic_list_x.len() > (usize::from(num_ref_idx_lx_active_minus1) + 1) {
-            ref_pic_list_x.pop();
+        if keeps_failed_pictures {
+            ref_pic_list_x.truncate(nidx.min(max_len));
+        } else {
+            while ref_pic_list_x.len() > max_len {
+                ref_pic_list_x.pop();
+            }
         }
 
         Ok(())
     }
 
     fn modify_ref_pic_list(
-        &self,
+        &mut self,
         cur_pic: &PictureData,
         hdr: &SliceHeader,
         ref_pic_list_type: RefPicList,
         ref_pic_list_indices: &[usize],
-    ) -> anyhow::Result<DpbPicRefList<H>> {
+        keeps_failed_pictures: bool,
+        missing: &mut Vec<MissingRef>,
+    ) -> anyhow::Result<ArrayVec<usize, 33>> {
         let (ref_pic_list_modification_flag_lx, num_ref_idx_lx_active_minus1, rplm) =
             match ref_pic_list_type {
                 RefPicList::RefPicList0 => (
@@ -799,11 +886,16 @@ where
                 ),
             };
 
-        let mut ref_pic_list: Vec<_> = ref_pic_list_indices
-            .iter()
-            .map(|&i| &self.dpb.entries()[i])
-            .take(usize::from(num_ref_idx_lx_active_minus1) + 1)
-            .collect();
+        let max_len = usize::from(num_ref_idx_lx_active_minus1) + 1;
+        if max_len > 32 {
+            anyhow::bail!(
+                "num_ref_idx_lx_active_minus1 out of range: {}",
+                num_ref_idx_lx_active_minus1
+            );
+        }
+
+        let mut ref_pic_list: ArrayVec<usize, 33> =
+            ref_pic_list_indices.iter().copied().take(max_len).collect();
 
         if !ref_pic_list_modification_flag_lx {
             return Ok(ref_pic_list);
@@ -811,6 +903,7 @@ where
 
         let mut pic_num_lx_pred = cur_pic.pic_num;
         let mut ref_idx_lx = 0;
+        let is_leading = self.is_leading(cur_pic);
 
         for modification in rplm {
             let idc = modification.modification_of_pic_nums_idc;
@@ -818,27 +911,32 @@ where
             let modified = match idc {
                 0 | 1 => Self::short_term_pic_list_modification(
                     cur_pic,
-                    &self.dpb,
+                    &mut self.dpb,
                     &mut ref_pic_list,
                     num_ref_idx_lx_active_minus1,
                     hdr.max_pic_num as i32,
                     modification,
                     &mut pic_num_lx_pred,
                     &mut ref_idx_lx,
+                    keeps_failed_pictures,
+                    missing,
                 ),
                 2 => Self::long_term_pic_list_modification(
-                    &self.dpb,
+                    cur_pic,
+                    &mut self.dpb,
                     &mut ref_pic_list,
                     num_ref_idx_lx_active_minus1,
                     self.max_long_term_frame_idx,
                     modification,
                     &mut ref_idx_lx,
+                    keeps_failed_pictures,
+                    missing,
                 ),
                 3 => break,
                 _ => anyhow::bail!("unexpected modification_of_pic_nums_idc {:?}", idc),
             };
             match modified {
-                Err(why) if self.is_leading(cur_pic) => {
+                Err(why) if !keeps_failed_pictures && is_leading => {
                     debug!("Leaving out a reference of a leading picture: {why:#}");
                 }
                 modified => modified?,
@@ -848,28 +946,32 @@ where
         Ok(ref_pic_list)
     }
 
-    /// Generate RefPicList0 and RefPicList1 in the specification. Computed for every slice, points
-    /// to the pictures in the DPB.
     fn create_ref_pic_lists(
         &mut self,
         cur_pic: &PictureData,
         hdr: &SliceHeader,
         ref_pic_lists: &ReferencePicLists,
-    ) -> anyhow::Result<RefPicLists<H>> {
+        keeps_failed_pictures: bool,
+    ) -> anyhow::Result<(ArrayVec<usize, 33>, ArrayVec<usize, 33>, Vec<MissingRef>)> {
+        let mut missing = Vec::new();
         let ref_pic_list0 = match hdr.slice_type {
             SliceType::P | SliceType::Sp => self.modify_ref_pic_list(
                 cur_pic,
                 hdr,
                 RefPicList::RefPicList0,
                 &ref_pic_lists.ref_pic_list_p0,
+                keeps_failed_pictures,
+                &mut missing,
             )?,
             SliceType::B => self.modify_ref_pic_list(
                 cur_pic,
                 hdr,
                 RefPicList::RefPicList0,
                 &ref_pic_lists.ref_pic_list_b0,
+                keeps_failed_pictures,
+                &mut missing,
             )?,
-            _ => Vec::new(),
+            _ => ArrayVec::new(),
         };
 
         let ref_pic_list1 = match hdr.slice_type {
@@ -878,11 +980,13 @@ where
                 hdr,
                 RefPicList::RefPicList1,
                 &ref_pic_lists.ref_pic_list_b1,
+                keeps_failed_pictures,
+                &mut missing,
             )?,
-            _ => Vec::new(),
+            _ => ArrayVec::new(),
         };
 
-        Ok(RefPicLists { ref_pic_list0, ref_pic_list1 })
+        Ok((ref_pic_list0, ref_pic_list1, missing))
     }
 
     /// 8.2.5.4: apply the picture's memory management control operations.
@@ -895,7 +999,11 @@ where
     /// marking they ask for is already the DPB's state, so nothing is lost.
     /// libavcodec (`ff_h264_execute_ref_pic_marking`) and GStreamer
     /// (`gst_h264_decoder_reference_picture_marking`) skip it the same way.
-    fn handle_memory_management_ops(&mut self, pic: &mut PictureData) -> Result<(), MmcoError> {
+    fn handle_memory_management_ops(
+        &mut self,
+        pic: &mut PictureData,
+        keeps_failed_pictures: bool,
+    ) -> Result<(), MmcoError> {
         let markings = pic.ref_pic_marking.clone();
 
         for marking in &markings.inner {
@@ -903,7 +1011,13 @@ where
                 0 => break,
                 1 => self.dpb.mmco_op_1(pic, marking),
                 2 => self.dpb.mmco_op_2(pic, marking),
-                3 => self.dpb.mmco_op_3(pic, marking),
+                3 => {
+                    if keeps_failed_pictures {
+                        self.dpb.mmco_op_3_allow_missing(pic, marking)
+                    } else {
+                        self.dpb.mmco_op_3(pic, marking)
+                    }
+                }
                 4 => {
                     self.max_long_term_frame_idx = self.dpb.mmco_op_4(marking);
                     Ok(())
@@ -930,7 +1044,12 @@ where
         Ok(())
     }
 
-    fn reference_pic_marking(&mut self, pic: &mut PictureData, sps: &Sps) -> anyhow::Result<()> {
+    fn reference_pic_marking(
+        &mut self,
+        pic: &mut PictureData,
+        sps: &Sps,
+        keeps_failed_pictures: bool,
+    ) -> anyhow::Result<()> {
         /* 8.2.5.1 */
         if matches!(pic.is_idr, IsIdr::Yes { .. }) {
             self.dpb.mark_all_as_unused_for_ref();
@@ -948,7 +1067,7 @@ where
         }
 
         if pic.ref_pic_marking.adaptive_ref_pic_marking_mode_flag {
-            self.handle_memory_management_ops(pic)?;
+            self.handle_memory_management_ops(pic, keeps_failed_pictures)?;
         } else {
             self.dpb.sliding_window_marking(pic, sps);
         }
@@ -1044,7 +1163,8 @@ where
         })?;
 
         if matches!(pic.reference(), Reference::ShortTerm | Reference::LongTerm) {
-            self.codec.reference_pic_marking(&mut pic, &pps.sps)?;
+            let keeps_failed = self.backend.keeps_failed_pictures();
+            self.codec.reference_pic_marking(&mut pic, &pps.sps, keeps_failed)?;
             self.codec.prev_ref_pic_info.fill(&pic);
         }
 
@@ -1269,7 +1389,11 @@ where
 
         let pic =
             self.init_current_pic(slice, &pps.sps, first_field.as_ref().map(|f| &f.0), timestamp)?;
-        let ref_pic_lists = self.codec.dpb.build_ref_pic_lists(&pic);
+        let ref_pic_lists = if self.backend.keeps_failed_pictures() {
+            self.codec.dpb.build_ref_pic_lists_with_nonexisting(&pic)
+        } else {
+            self.codec.dpb.build_ref_pic_lists(&pic)
+        };
 
         debug!("Decode picture POC {:?}", pic.pic_order_cnt);
 
@@ -1329,35 +1453,116 @@ where
         // A slice can technically refer to another PPS.
         let pps =
             self.codec.parser.get_pps(slice.header.pic_parameter_set_id).context("Invalid PPS")?;
-        cur_pic.pps = Rc::clone(pps);
 
         // Make sure that no negotiation is possible mid-picture. How could it?
         // We'd lose the context with the previous slices on it.
-        if Self::negotiation_possible(&cur_pic.pps.sps, &self.codec.negotiation_info) {
+        if Self::negotiation_possible(&pps.sps, &self.codec.negotiation_info) {
             return Err(anyhow!("invalid stream: inter-frame renegotiation requested").into());
         }
+        cur_pic.pps = Rc::clone(pps);
 
+        let keeps_failed = self.backend.keeps_failed_pictures();
         let is_leading = self.codec.is_leading(&cur_pic.pic);
-        let holds_gap = self.codec.dpb.entries().iter().any(|entry| entry.pic.borrow().nonexisting);
 
-        // Lists the DPB cannot fill name a picture it does not hold.
-        let RefPicLists { ref_pic_list0, ref_pic_list1 } = self
+        let (list0_indices, list1_indices, mut missing_refs) = self
             .codec
-            .create_ref_pic_lists(&cur_pic.pic, &slice.header, &cur_pic.ref_pic_lists)
+            .create_ref_pic_lists(
+                &cur_pic.pic,
+                &slice.header,
+                &cur_pic.ref_pic_lists,
+                keeps_failed,
+            )
             .map_err(DecodeError::LostReferences)?;
 
-        // A stream that allows gaps in frame_num does not tell a lost picture from one it left
-        // out. But it never refers to what fills a gap, so where the DPB offers a slice nothing
-        // else, the picture it does refer to was lost.
-        if holds_gap
-            && !is_leading
+        if !is_leading
             && matches!(slice.header.slice_type, SliceType::P | SliceType::Sp | SliceType::B)
-            && ref_pic_list0.iter().all(|entry| entry.pic.borrow().nonexisting)
+            && self.codec.dpb.entries().iter().any(|entry| {
+                let pic = entry.pic.borrow();
+                pic.is_ref() && pic.nonexisting
+            })
         {
-            return Err(DecodeError::LostReferences(anyhow!(
-                "the pictures a gap in frame_num left out are the only references"
-            )));
+            if !keeps_failed {
+                let list0_all_nonexisting = list0_indices
+                    .iter()
+                    .all(|&i| self.codec.dpb.entries()[i].pic.borrow().nonexisting);
+                if list0_all_nonexisting {
+                    return Err(DecodeError::LostReferences(anyhow!(
+                        "the pictures a gap in frame_num left out are the only references"
+                    )));
+                }
+            } else {
+                let all_nonexisting = list0_indices
+                    .iter()
+                    .chain(&list1_indices)
+                    .all(|&i| self.codec.dpb.entries()[i].pic.borrow().nonexisting);
+                if all_nonexisting {
+                    // Sign 3: lists of a P or B slice (not a leading picture) hold nothing but
+                    // inferred frames.
+                    let mut marked_any = false;
+                    for &i in list0_indices.iter().chain(&list1_indices) {
+                        if self.codec.dpb.entries()[i].pic.borrow().nonexisting {
+                            self.codec.dpb.mark_lost(i);
+                            marked_any = true;
+                        }
+                    }
+                    if !marked_any {
+                        // Lists stayed empty (e.g., B slice in POC type 0 when every short-term
+                        // reference in the DPB is inferred): mark every inferred reference in the
+                        // DPB as lost and report it.
+                        let mut inferred_positions = ArrayVec::<usize, 32>::new();
+                        for (i, entry) in self.codec.dpb.entries().iter().enumerate() {
+                            let pic = entry.pic.borrow();
+                            if pic.is_ref() && pic.nonexisting {
+                                let _ = inferred_positions.try_push(i);
+                            }
+                        }
+                        for pos in inferred_positions {
+                            self.codec.dpb.mark_lost(pos);
+                            let frame_num = self.codec.dpb.entries()[pos].pic.borrow().frame_num;
+                            H264DecoderState::<B::Handle, B::Picture>::push_missing(
+                                &mut missing_refs,
+                                MissingRef::Inferred { frame_num },
+                            );
+                        }
+                    }
+                }
+            }
         }
+
+        if keeps_failed {
+            for &i in list0_indices.iter().chain(&list1_indices) {
+                let entry = &self.codec.dpb.entries()[i];
+                if entry.lost {
+                    let frame_num = entry.pic.borrow().frame_num;
+                    H264DecoderState::<B::Handle, B::Picture>::push_missing(
+                        &mut missing_refs,
+                        MissingRef::Inferred { frame_num },
+                    );
+                }
+            }
+            if cur_pic.pic.pic_order_cnt_type == 0
+                && matches!(slice.header.slice_type, SliceType::B)
+            {
+                for entry in self.codec.dpb.entries() {
+                    if entry.lost {
+                        let pic = entry.pic.borrow();
+                        if matches!(pic.reference(), Reference::ShortTerm) {
+                            H264DecoderState::<B::Handle, B::Picture>::push_missing(
+                                &mut missing_refs,
+                                MissingRef::Inferred { frame_num: pic.frame_num },
+                            );
+                        }
+                    }
+                }
+            }
+            for which in missing_refs {
+                self.backend.missing_reference(&mut cur_pic.backend_pic, which);
+            }
+        }
+
+        let entries = self.codec.dpb.entries();
+        let ref_pic_list0: ArrayVec<_, 32> = list0_indices.iter().map(|&i| &entries[i]).collect();
+        let ref_pic_list1: ArrayVec<_, 32> = list1_indices.iter().map(|&i| &entries[i]).collect();
 
         self.backend.decode_slice(
             &mut cur_pic.backend_pic,
@@ -1418,7 +1623,17 @@ where
             Some(cur_pic) => cur_pic,
         };
 
-        self.handle_slice(&mut cur_pic, slice)?;
+        match self.handle_slice(&mut cur_pic, slice) {
+            Ok(()) => {}
+            Err(e @ DecodeError::BackendError(_)) => return Err(e),
+            Err(err) if self.backend.keeps_failed_pictures() => {
+                self.backend.fail_picture(&mut cur_pic.backend_pic, &err.to_string());
+                self.codec.skip_slices = true;
+                self.codec.current_pic = Some(cur_pic);
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
         self.codec.current_pic = Some(cur_pic);
 
         Ok(())
@@ -1467,15 +1682,30 @@ where
                 let nal_ref_idc = nalu.header.ref_idc;
                 // `first_mb_in_slice`, first in a slice's header, is 0 where its first bit is set.
                 let continues_picture = nalu.as_ref().get(1).is_some_and(|byte| byte & 0x80 == 0);
-                let slice = self.codec.parser.parse_slice_header(nalu).map_err(|err| {
-                    // The current picture is not whole if the slice was one of its own, not of
-                    // the picture after it, which may be lost already.
-                    if continues_picture && !self.codec.skip_slices {
-                        self.codec.current_pic = None;
+                let slice = match self.codec.parser.parse_slice_header(nalu) {
+                    Ok(slice) => slice,
+                    Err(err) => {
+                        if self.backend.keeps_failed_pictures() {
+                            if continues_picture && !self.codec.skip_slices {
+                                if let Some(cur_pic) = self.codec.current_pic.as_mut() {
+                                    self.backend.fail_picture(&mut cur_pic.backend_pic, &err);
+                                    self.codec.skip_slices = true;
+                                    return Ok(());
+                                }
+                            }
+                            if continues_picture && self.codec.skip_slices {
+                                return Ok(());
+                            }
+                            self.codec.lose_picture(nal_ref_idc);
+                            return Err(DecodeError::LostReferences(anyhow!(err)));
+                        }
+                        if continues_picture && !self.codec.skip_slices {
+                            self.codec.current_pic = None;
+                        }
+                        self.codec.lose_picture(nal_ref_idc);
+                        return Err(DecodeError::ParseFrameError(err));
                     }
-                    self.codec.lose_picture(nal_ref_idc);
-                    DecodeError::ParseFrameError(err)
-                })?;
+                };
                 if slice.header.first_mb_in_slice == 0 {
                     self.codec.skip_slices = false;
                 } else if self.codec.skip_slices {

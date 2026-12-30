@@ -42,7 +42,7 @@ use crate::decoder::DecoderEvent;
 use crate::Resolution;
 
 pub(super) const STILL: &[u8] = include_bytes!("../../../codec/h265/test_data/64x64-I.h265");
-pub(super) const VIDEO: &[u8] = include_bytes!("../../../codec/h265/test_data/test-25fps.h265");
+pub(crate) const VIDEO: &[u8] = include_bytes!("../../../codec/h265/test_data/test-25fps.h265");
 const CRA: &[u8] = include_bytes!("../../../codec/h265/test_data/64x64-IDR-P-CRA.h265");
 
 impl StatelessDecoderBackendPicture<H265> for HostBackend {
@@ -60,19 +60,52 @@ impl StatelessH265DecoderBackend for HostBackend {
         timestamp: u64,
         alloc_cb: &mut dyn FnMut() -> Option<HostFrame>,
     ) -> NewPictureResult<PendingPicture> {
-        Self::pending_picture(timestamp, alloc_cb)
+        self.pending_picture(timestamp, alloc_cb)
     }
 
     fn begin_picture(
         &mut self,
-        _picture: &mut PendingPicture,
+        picture: &mut PendingPicture,
         _picture_data: &PictureData,
         _sps: &Sps,
         _pps: &Pps,
         _dpb: &Dpb<HostHandle>,
-        _rps: &RefPicSet<HostHandle>,
+        rps: &RefPicSet<HostHandle>,
         _slice: &Slice,
     ) -> StatelessBackendResult<()> {
+        let mut present_pocs = Vec::new();
+        let mut missing_pocs = Vec::new();
+        let mut present_handles = Vec::new();
+
+        for i in 0..rps.num_poc_st_curr_before() {
+            if let Some(entry) = &rps.ref_pic_set_st_curr_before()[i] {
+                present_pocs.push(rps.poc_st_curr_before()[i]);
+                present_handles.push(Some(&entry.1));
+            } else {
+                missing_pocs.push((rps.poc_st_curr_before()[i], true));
+                present_handles.push(None);
+            }
+        }
+        for i in 0..rps.num_poc_st_curr_after() {
+            if let Some(entry) = &rps.ref_pic_set_st_curr_after()[i] {
+                present_pocs.push(rps.poc_st_curr_after()[i]);
+                present_handles.push(Some(&entry.1));
+            } else {
+                missing_pocs.push((rps.poc_st_curr_after()[i], true));
+                present_handles.push(None);
+            }
+        }
+        for i in 0..rps.num_poc_lt_curr() {
+            if let Some(entry) = &rps.ref_pic_set_lt_curr()[i] {
+                present_pocs.push(rps.poc_lt_curr()[i]);
+                present_handles.push(Some(&entry.1));
+            } else {
+                missing_pocs.push((rps.poc_lt_curr()[i], rps.curr_delta_poc_msb_present_flag()[i]));
+                present_handles.push(None);
+            }
+        }
+        picture.name_references(present_handles);
+        picture.record_hevc_rps(present_pocs, missing_pocs);
         Ok(())
     }
 
@@ -91,6 +124,10 @@ impl StatelessH265DecoderBackend for HostBackend {
     fn submit_picture(&mut self, picture: PendingPicture) -> StatelessBackendResult<HostHandle> {
         self.submit(picture)
     }
+
+    fn fail_picture(&mut self, picture: &mut PendingPicture, why: &str) {
+        picture.mark_failed(why);
+    }
 }
 
 pub(super) type Decoder = StatelessDecoder<H265, HostBackend>;
@@ -103,7 +140,7 @@ pub(super) fn new_decoder() -> Decoder {
 /// The NAL units of `stream`'s picture `index` (in decoding order; each picture of these streams
 /// is one slice segment) and of the parameter sets and SEI after the picture before it, each
 /// behind a four-byte start code, but those of the types `without`.
-pub(super) fn picture(stream: &[u8], index: usize, without: &[NaluType]) -> Vec<Vec<u8>> {
+pub(crate) fn picture(stream: &[u8], index: usize, without: &[NaluType]) -> Vec<Vec<u8>> {
     let mut cursor = Cursor::new(stream);
     let (mut units, mut seen) = (Vec::new(), 0);
     while let Ok(nalu) = Nalu::next(&mut cursor) {

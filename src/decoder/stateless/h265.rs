@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod empty_ref_pic_set_tests;
 #[cfg(test)]
-mod forget_stream_tests;
+pub(super) mod forget_stream_tests;
 #[cfg(test)]
 mod format_change_tests;
 #[cfg(test)]
@@ -14,6 +14,10 @@ mod layer_tests;
 mod negotiation_tests;
 #[cfg(test)]
 mod pic_order_cnt_tests;
+#[cfg(test)]
+mod pps_parse_error_tests;
+#[cfg(test)]
+mod rasl_allocation_tests;
 #[cfg(test)]
 mod ref_pic_list_tests;
 #[cfg(test)]
@@ -24,6 +28,7 @@ mod released_picture_tests;
 mod vaapi;
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::Cursor;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::AsFd;
@@ -44,6 +49,7 @@ use crate::codec::h265::parser::ShortTermRefPicSet;
 use crate::codec::h265::parser::Slice;
 use crate::codec::h265::parser::SliceHeader;
 use crate::codec::h265::parser::Sps;
+use crate::codec::h265::parser::MAX_PPS_COUNT;
 use crate::codec::h265::picture::PictureData;
 use crate::codec::h265::picture::Reference;
 use crate::decoder::stateless::DecodeError;
@@ -111,6 +117,10 @@ pub trait StatelessH265DecoderBackend:
     /// operations for `picture`. At this point, `decode_slice` has been called
     /// for all slices.
     fn submit_picture(&mut self, picture: Self::Picture) -> StatelessBackendResult<Self::Handle>;
+
+    /// A part of the picture can't be read. Nothing of it will be submitted; `submit_picture`
+    /// still follows and returns a failed handle.
+    fn fail_picture(&mut self, _picture: &mut Self::Picture, _why: &str) {}
 }
 
 /// An entry in the Reference Picture Lists. Unlike H.264, H.265 can use the
@@ -205,9 +215,14 @@ pub struct RefPicSet<T> {
 /// ~100 lines of verified spec logic, so the derived state is exposed directly.
 ///
 /// Slices are length `MAX_DPB_SIZE`; only the first `num_poc_*` entries of each
-/// array are meaningful (the remainder are `Default`/`None`). `DpbEntry`'s
-/// second tuple field is the backend handle, from which a backend recovers its
-/// own DPB slot index.
+/// array are meaningful (the remainder are `Default`/`None`). Within
+/// `0..num_poc_*`, a `ref_pic_set_*` slot may still be `None` when the
+/// referenced picture is missing from the DPB ("no reference picture" per
+/// clause 8.3.2); in that case the matching `poc_*[i]` entry — and for
+/// long-term lists, `curr_delta_poc_msb_present_flag[i]` /
+/// `foll_delta_poc_msb_present_flag[i]` — identifies the missing reference.
+/// `DpbEntry`'s second tuple field is the backend handle, from which a backend
+/// recovers its own DPB slot index.
 impl<T> RefPicSet<T> {
     /// `NumPocStCurrBefore` — count of valid `ref_pic_set_st_curr_before` /
     /// `poc_st_curr_before` entries.
@@ -258,25 +273,37 @@ impl<T> RefPicSet<T> {
         &self.poc_lt_foll
     }
 
-    /// `RefPicSetStCurrBefore` — DPB entries; first `num_poc_st_curr_before`
-    /// are `Some`.
+    /// `RefPicSetStCurrBefore` — DPB entries for the first
+    /// `num_poc_st_curr_before` positions; an entry is `None` when that
+    /// reference is missing from the DPB, in which case `poc_st_curr_before[i]`
+    /// identifies the missing POC.
     pub fn ref_pic_set_st_curr_before(&self) -> &[Option<DpbEntry<T>>] {
         &self.ref_pic_set_st_curr_before
     }
-    /// `RefPicSetStCurrAfter` — DPB entries; first `num_poc_st_curr_after` are
-    /// `Some`.
+    /// `RefPicSetStCurrAfter` — DPB entries for the first
+    /// `num_poc_st_curr_after` positions; an entry is `None` when that
+    /// reference is missing from the DPB, in which case `poc_st_curr_after[i]`
+    /// identifies the missing POC.
     pub fn ref_pic_set_st_curr_after(&self) -> &[Option<DpbEntry<T>>] {
         &self.ref_pic_set_st_curr_after
     }
-    /// `RefPicSetStFoll` — DPB entries; first `num_poc_st_foll` are `Some`.
+    /// `RefPicSetStFoll` — DPB entries for the first `num_poc_st_foll`
+    /// positions; an entry is `None` when that reference is missing from the
+    /// DPB, in which case `poc_st_foll[i]` identifies the missing POC.
     pub fn ref_pic_set_st_foll(&self) -> &[Option<DpbEntry<T>>] {
         &self.ref_pic_set_st_foll
     }
-    /// `RefPicSetLtCurr` — DPB entries; first `num_poc_lt_curr` are `Some`.
+    /// `RefPicSetLtCurr` — DPB entries for the first `num_poc_lt_curr`
+    /// positions; an entry is `None` when that reference is missing from the
+    /// DPB, in which case `poc_lt_curr[i]` and
+    /// `curr_delta_poc_msb_present_flag[i]` identify the missing reference.
     pub fn ref_pic_set_lt_curr(&self) -> &[Option<DpbEntry<T>>] {
         &self.ref_pic_set_lt_curr
     }
-    /// `RefPicSetLtFoll` — DPB entries; first `num_poc_lt_foll` are `Some`.
+    /// `RefPicSetLtFoll` — DPB entries for the first `num_poc_lt_foll`
+    /// positions; an entry is `None` when that reference is missing from the
+    /// DPB, in which case `poc_lt_foll[i]` and
+    /// `foll_delta_poc_msb_present_flag[i]` identify the missing reference.
     pub fn ref_pic_set_lt_foll(&self) -> &[Option<DpbEntry<T>>] {
         &self.ref_pic_set_lt_foll
     }
@@ -516,6 +543,67 @@ impl<T> Default for ReferencePicLists<T> {
     }
 }
 
+/// Maximum total bytes retained across all deferred PPS NAL units awaiting their SPS.
+const MAX_PENDING_PPS_BYTES: usize = 64 * 1024;
+
+/// Bounded 64-slot table of deferred PPS NAL units keyed by `pic_parameter_set_id`.
+#[derive(Default)]
+struct PendingPpsTable {
+    entries: BTreeMap<u8, (u8, Nalu<'static>)>,
+    total_bytes: usize,
+}
+
+impl PendingPpsTable {
+    fn insert(&mut self, pps_id: u8, sps_id: u8, nalu: Nalu<'_>) -> Result<(), String> {
+        if usize::from(pps_id) >= MAX_PPS_COUNT {
+            return Err(format!("Invalid pic_parameter_set_id {pps_id}"));
+        }
+        let new_bytes = nalu.data.len();
+        let existing_bytes = self.entries.get(&pps_id).map_or(0, |(_, existing)| existing.data.len());
+        let next_total =
+            self.total_bytes.saturating_sub(existing_bytes).checked_add(new_bytes);
+        if next_total.is_none_or(|total| total > MAX_PENDING_PPS_BYTES) {
+            self.remove(pps_id);
+            return Err(format!(
+                "Deferred PPS buffer budget ({MAX_PENDING_PPS_BYTES} bytes) exceeded"
+            ));
+        }
+        self.entries.insert(pps_id, (sps_id, nalu.into_owned()));
+        self.total_bytes = next_total.unwrap();
+        Ok(())
+    }
+
+    fn remove(&mut self, pps_id: u8) {
+        if let Some((_, removed)) = self.entries.remove(&pps_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
+        }
+    }
+
+    fn take_for_sps(&mut self, sps_id: u8) -> Vec<Nalu<'static>> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let matching_ids: Vec<u8> = self
+            .entries
+            .iter()
+            .filter_map(|(&pps_id, (entry_sps_id, _))| (*entry_sps_id == sps_id).then_some(pps_id))
+            .collect();
+        let mut taken = Vec::with_capacity(matching_ids.len());
+        for pps_id in matching_ids {
+            if let Some((_, nalu)) = self.entries.remove(&pps_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(nalu.data.len());
+                taken.push(nalu);
+            }
+        }
+        taken
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
 pub struct H265DecoderState<H: DecodedHandle, P> {
     /// A parser to extract bitstream metadata
     parser: Parser,
@@ -558,7 +646,7 @@ pub struct H265DecoderState<H: DecodedHandle, P> {
     /// picture begins (after a dropped RASL picture, a failed slice, or a stray continuation).
     skip_slices: bool,
 
-    pending_pps: Vec<Nalu<'static>>,
+    pending_pps: PendingPpsTable,
 }
 
 impl<H, P> Default for H265DecoderState<H, P>
@@ -1046,6 +1134,16 @@ where
             return Err(DecodeError::CheckEvents);
         }
 
+        if pic.nalu_type.is_rasl() && self.codec.irap_no_rasl_output_flag {
+            self.codec.first_picture_after_eos = false;
+            self.codec.first_picture_in_bitstream = false;
+            log::debug!(
+                "Dropping POC {}, as it may not be decodable according to the specification",
+                pic.pic_order_cnt_val
+            );
+            return Ok(None);
+        }
+
         let mut backend_pic = self.backend.new_picture(timestamp, alloc_cb)?;
 
         self.codec.first_picture_after_eos = false;
@@ -1053,20 +1151,6 @@ where
 
         if pic.nalu_type.is_irap() {
             self.codec.irap_no_rasl_output_flag = pic.no_rasl_output_flag;
-        } else if pic.nalu_type.is_rasl() && self.codec.irap_no_rasl_output_flag {
-            // NOTE – All RASL pictures are leading pictures of an associated
-            // BLA or CRA picture. When the associated IRAP picture has
-            // NoRaslOutputFlag equal to 1, the RASL picture is not output and
-            // may not be correctly decodable, as the RASL picture may contain
-            // references to pictures that are not present in the bitstream.
-            // RASL pictures are not used as reference pictures for the decoding
-            // process of non-RASL pictures.
-            log::debug!(
-                "Dropping POC {}, as it may not be decodable according to the specification",
-                pic.pic_order_cnt_val
-            );
-
-            return Ok(None);
         }
 
         log::debug!("Decode picture POC {}", pic.pic_order_cnt_val);
@@ -1107,11 +1191,7 @@ where
         &mut self,
         pic: &mut CurrentPicState<B::Handle, B::Picture>,
         slice: &Slice,
-    ) -> anyhow::Result<()> {
-        // A dependent slice may refer to a previous SPS which
-        // is not the one currently in use.
-        self.update_current_set_ids(slice.header.pic_parameter_set_id)?;
-
+    ) -> Result<(), DecodeError> {
         let pps = self
             .codec
             .parser
@@ -1119,22 +1199,27 @@ where
             .context("invalid PPS ID")?;
         let sps = pps.sps.as_ref();
 
-        pic.ref_pic_lists = self.codec.rps.build_ref_pic_lists(&slice.header, pps, &pic.pic)?;
-
         // Make sure that no negotiation is possible mid-picture. How could it?
         // We'd lose the context with the previous slices on it.
         if Self::negotiation_possible(sps, &self.codec.dpb, &self.codec.negotiation_info) {
-            anyhow::bail!("invalid stream: mid-frame format negotiation requested");
+            return Err(anyhow!("invalid stream: mid-frame format negotiation requested").into());
         }
+
+        let ref_pic_lists = self.codec.rps.build_ref_pic_lists(&slice.header, pps, &pic.pic)?;
 
         self.backend.decode_slice(
             &mut pic.backend_pic,
             slice,
             sps,
             pps,
-            &pic.ref_pic_lists.ref_pic_list0,
-            &pic.ref_pic_lists.ref_pic_list1,
+            &ref_pic_lists.ref_pic_list0,
+            &ref_pic_lists.ref_pic_list1,
         )?;
+
+        pic.ref_pic_lists = ref_pic_lists;
+        // A dependent slice may refer to a previous SPS which
+        // is not the one currently in use.
+        self.update_current_set_ids(slice.header.pic_parameter_set_id)?;
 
         Ok(())
     }
@@ -1204,6 +1289,22 @@ where
         Ok(())
     }
 
+    fn activate_pending_pps(&mut self, sps_id: u8) -> Result<(), DecodeError> {
+        let pending_pps = self.codec.pending_pps.take_for_sps(sps_id);
+        let mut first_err = None;
+        for pps in pending_pps {
+            if let Err(err) = self.codec.parser.parse_pps(&pps) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(DecodeError::ParseFrameError(err));
+        }
+        Ok(())
+    }
+
     fn process_nalu(
         &mut self,
         timestamp: u64,
@@ -1220,25 +1321,29 @@ where
                     .map_err(|err| DecodeError::ParseFrameError(err))?;
             }
             NaluType::SpsNut => {
-                self.codec
+                let sps_id = self
+                    .codec
                     .parser
                     .parse_sps(&nalu)
-                    .map_err(|err| DecodeError::ParseFrameError(err))?;
-
-                let pending_pps = std::mem::take(&mut self.codec.pending_pps);
-
-                // Try parsing the PPS again.
-                for pps in pending_pps.into_iter() {
-                    if self.codec.parser.parse_pps(&pps).is_err() {
-                        // Failed to parse PPS add it again to pending
-                        self.codec.pending_pps.push(pps);
-                    }
-                }
+                    .map_err(DecodeError::ParseFrameError)?
+                    .seq_parameter_set_id;
+                self.activate_pending_pps(sps_id)?;
             }
 
             NaluType::PpsNut => {
-                if self.codec.parser.parse_pps(&nalu).is_err() {
-                    self.codec.pending_pps.push(nalu.into_owned())
+                let (pps_id, sps_id) =
+                    Parser::pps_ids(&nalu).map_err(DecodeError::ParseFrameError)?;
+                if self.codec.parser.get_sps(sps_id).is_none() {
+                    self.codec
+                        .pending_pps
+                        .insert(pps_id, sps_id, nalu)
+                        .map_err(DecodeError::ParseFrameError)?;
+                } else {
+                    self.codec.pending_pps.remove(pps_id);
+                    self.codec
+                        .parser
+                        .parse_pps(&nalu)
+                        .map_err(DecodeError::ParseFrameError)?;
                 }
             }
 
@@ -1259,13 +1364,30 @@ where
             | NaluType::RaslR
             | NaluType::CraNut => {
                 let continues_picture = nalu.as_ref().get(2).is_some_and(|byte| byte & 0x80 == 0);
-                let mut slice = self.codec.parser.parse_slice_header(nalu).map_err(|err| {
-                    if continues_picture && !self.codec.skip_slices {
-                        self.codec.current_pic = None;
+                let mut slice = match self.codec.parser.parse_slice_header(nalu) {
+                    Ok(slice) => slice,
+                    Err(err) => {
+                        if self.backend.keeps_failed_pictures() {
+                            if continues_picture && !self.codec.skip_slices {
+                                if let Some(cur_pic) = self.codec.current_pic.as_mut() {
+                                    self.backend.fail_picture(&mut cur_pic.backend_pic, &err);
+                                    self.codec.skip_slices = true;
+                                    return Ok(());
+                                }
+                            }
+                            if continues_picture && self.codec.skip_slices {
+                                return Ok(());
+                            }
+                            self.codec.skip_slices = true;
+                            return Err(DecodeError::LostReferences(anyhow!(err)));
+                        }
+                        if continues_picture && !self.codec.skip_slices {
+                            self.codec.current_pic = None;
+                        }
+                        self.codec.skip_slices = true;
+                        return Err(DecodeError::ParseFrameError(err));
                     }
-                    self.codec.skip_slices = true;
-                    DecodeError::ParseFrameError(err)
-                })?;
+                };
 
                 let first_slice_segment_in_pic_flag = slice.header.first_slice_segment_in_pic_flag;
 
@@ -1285,10 +1407,27 @@ where
                 }
 
                 if slice.header.dependent_slice_segment_flag {
-                    let previous_independent_header = self.codec.last_independent_slice_header.as_ref().ok_or(anyhow!("Cannot process an dependent slice without first processing and independent one"))?.clone();
-                    slice
-                        .replace_header(previous_independent_header)
-                        .map_err(|err| DecodeError::ParseFrameError(err))?;
+                    let replaced = self
+                        .codec
+                        .last_independent_slice_header
+                        .as_ref()
+                        .ok_or_else(|| {
+                            "Cannot process an dependent slice without first processing and independent one".to_string()
+                        })
+                        .cloned()
+                        .and_then(|prev| slice.replace_header(prev));
+                    if let Err(err) = replaced {
+                        if self.backend.keeps_failed_pictures() {
+                            if let Some(cur_pic) = self.codec.current_pic.as_mut() {
+                                self.backend.fail_picture(&mut cur_pic.backend_pic, &err);
+                                self.codec.skip_slices = true;
+                                return Ok(());
+                            }
+                            self.codec.skip_slices = true;
+                            return Err(DecodeError::LostReferences(anyhow!(err)));
+                        }
+                        return Err(DecodeError::ParseFrameError(err));
+                    }
                 } else {
                     self.codec.last_independent_slice_header = Some(slice.header.clone());
                 }
@@ -1314,9 +1453,19 @@ where
                 // Picture may have been dropped during begin_picture()
                 match cur_pic {
                     Some(mut cur_pic) => {
-                        self.handle_slice(&mut cur_pic, &slice).inspect_err(|_| {
+                        if let Err(err) = self.handle_slice(&mut cur_pic, &slice) {
                             self.codec.skip_slices = true;
-                        })?;
+                            if matches!(err, DecodeError::BackendError(_)) {
+                                return Err(err);
+                            }
+                            if self.backend.keeps_failed_pictures() {
+                                self.backend
+                                    .fail_picture(&mut cur_pic.backend_pic, &err.to_string());
+                                self.codec.current_pic = Some(cur_pic);
+                                return Ok(());
+                            }
+                            return Err(err);
+                        }
                         self.codec.current_pic = Some(cur_pic);
                     }
                     None => {
@@ -1379,18 +1528,27 @@ where
             return Ok(nalu_len);
         }
 
+        let mut parsed_sps_id = None;
         if nalu.header.type_ == NaluType::SpsNut {
-            let sps = self
-                .codec
-                .parser
-                .parse_sps(&nalu)
-                .map_err(|err| DecodeError::ParseFrameError(err))?
-                .clone();
             if matches!(self.decoding_state, DecodingState::AwaitingStreamInfo) {
+                let sps = self
+                    .codec
+                    .parser
+                    .parse_sps(&nalu)
+                    .map_err(DecodeError::ParseFrameError)?
+                    .clone();
+                parsed_sps_id = Some(sps.seq_parameter_set_id);
                 // If more SPS come along we will renegotiate in begin_picture().
                 self.renegotiate_if_needed(RenegotiationType::NewSps(&sps))?;
             } else if matches!(self.decoding_state, DecodingState::Reset) {
                 // We can resume decoding since the decoding parameters have not changed.
+                parsed_sps_id = Some(
+                    self.codec
+                        .parser
+                        .parse_sps(&nalu)
+                        .map_err(DecodeError::ParseFrameError)?
+                        .seq_parameter_set_id,
+                );
                 self.decoding_state = DecodingState::Decoding;
             }
         } else if matches!(self.decoding_state, DecodingState::Reset) {
@@ -1409,7 +1567,9 @@ where
             // Process parameter sets, but skip input until we get information
             // from the stream.
             DecodingState::AwaitingStreamInfo | DecodingState::Reset => {
-                if matches!(
+                if let Some(sps_id) = parsed_sps_id {
+                    self.activate_pending_pps(sps_id)?;
+                } else if matches!(
                     nalu.header.type_,
                     NaluType::VpsNut | NaluType::SpsNut | NaluType::PpsNut
                 ) {
@@ -1423,7 +1583,11 @@ where
                 return Err(DecodeError::CheckEvents);
             }
             DecodingState::Decoding => {
-                self.process_nalu(timestamp, nalu, alloc_cb)?;
+                if let Some(sps_id) = parsed_sps_id {
+                    self.activate_pending_pps(sps_id)?;
+                } else {
+                    self.process_nalu(timestamp, nalu, alloc_cb)?;
+                }
             }
         }
 
@@ -1441,8 +1605,10 @@ where
         // dropped instead of decoded against missing references. FFmpeg's
         // `hevc_decode_flush` sets its `eos` for the same reason.
         self.codec.first_picture_after_eos = true;
+        self.codec.irap_no_rasl_output_flag = false;
         self.codec.skip_slices = false;
         self.codec.last_independent_slice_header = None;
+        self.codec.pending_pps.clear();
 
         Ok(())
     }

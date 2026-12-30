@@ -90,6 +90,21 @@ pub struct Vp9DecoderState<H: DecodedHandle> {
     negotiation_info: NegotiationInfo,
 }
 
+#[cfg(test)]
+impl<H: DecodedHandle> Vp9DecoderState<H> {
+    pub(super) fn double_negotiated_width(&mut self) {
+        self.negotiation_info.coded_resolution.width *= 2;
+    }
+
+    pub(super) fn clear_reference_frames(&mut self) {
+        self.reference_frames = Default::default();
+    }
+
+    pub(super) fn reference_frames(&self) -> &[Option<H>; NUM_REF_FRAMES] {
+        &self.reference_frames
+    }
+}
+
 impl<H> Default for Vp9DecoderState<H>
 where
     H: DecodedHandle,
@@ -112,7 +127,11 @@ where
     /// Refuse the frame of `header` if it shows or refers to a lost one, or to none at all: the
     /// decoder holds no frame at first and after a flush, which a frame of another size makes too,
     /// though it may be no key frame and predict from the frames before it.
-    fn check_references(&self, header: &Header) -> Result<(), DecodeError> {
+    fn check_references(
+        &self,
+        header: &Header,
+        keeps_failed_pictures: bool,
+    ) -> Result<(), DecodeError> {
         let used = if header.show_existing_frame {
             1 << header.frame_to_show_map_idx
         } else if header.frame_type == FrameType::KeyFrame || header.intra_only {
@@ -126,11 +145,14 @@ where
                 "the frame uses reference slots {lost:#010b}, whose frames were not decoded"
             )));
         }
-        let mut held = self.reference_frames.iter().enumerate().filter(|(_, held)| held.is_some());
-        if !held.any(|(slot, _)| used & 1 << slot != 0) {
-            return Err(DecodeError::LostReferences(anyhow::anyhow!(
-                "the frame uses reference slots {used:#010b}, which hold no frame"
-            )));
+        if !keeps_failed_pictures {
+            let mut held =
+                self.reference_frames.iter().enumerate().filter(|(_, held)| held.is_some());
+            if !held.any(|(slot, _)| used & 1 << slot != 0) {
+                return Err(DecodeError::LostReferences(anyhow::anyhow!(
+                    "the frame uses reference slots {used:#010b}, which hold no frame"
+                )));
+            }
         }
         Ok(())
     }
@@ -200,17 +222,23 @@ where
         &mut self,
         frame_to_show_map_idx: u8,
         timestamp: u64,
+        keeps_failed: bool,
     ) -> Result<(), DecodeError> {
         // Frame to be shown. Because the spec mandates that frame_to_show_map_idx references a
         // valid entry in the DPB, an non-existing index means that the stream is invalid.
         let idx = usize::from(frame_to_show_map_idx);
-        let ref_frame = self
+        let slot = self
             .codec
             .reference_frames
             .get(idx)
-            .ok_or_else(|| anyhow::anyhow!("invalid reference frame index in header"))?
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("empty reference frame referenced in frame header"))?;
+            .ok_or_else(|| anyhow::anyhow!("invalid reference frame index in header"))?;
+        let Some(ref_frame) = slot.as_ref() else {
+            if keeps_failed {
+                // Empty slot: no error, no picture, no slot changes.
+                return Ok(());
+            }
+            return Err(anyhow::anyhow!("empty reference frame referenced in frame header").into());
+        };
 
         // We are done, no further processing needed.
         let decoded_handle = self.backend.duplicate_handle(ref_frame, timestamp);
@@ -281,13 +309,16 @@ where
             <<B as StatelessDecoderBackend>::Handle as DecodedHandle>::Frame,
         >,
     ) -> Result<usize, DecodeError> {
+        let keeps_failed = self.backend.keeps_failed_pictures();
         let frames = self.codec.parser.parse_chunk(bitstream).map_err(|why| {
             // Which slots the chunk's frames refresh is not known: any. A header after a lost frame
             // is read against what the parser keeps of the frame before that one, and may be
             // refused for it.
-            match std::mem::replace(&mut self.codec.lost_references, u8::MAX) {
-                0 => DecodeError::ParseFrameError(why),
-                _ => DecodeError::LostReferences(anyhow::anyhow!(why)),
+            let prev_lost = std::mem::replace(&mut self.codec.lost_references, u8::MAX);
+            if keeps_failed || prev_lost != 0 {
+                DecodeError::LostReferences(anyhow::anyhow!(why))
+            } else {
+                DecodeError::ParseFrameError(why)
             }
         })?;
 
@@ -380,11 +411,14 @@ where
                 // Then process each frame.
                 let mut frames = frames_with_pictures.into_iter();
                 while let Some((frame, picture)) = frames.next() {
-                    let handled =
-                        self.codec.check_references(&frame.header).and_then(|()| match picture {
+                    let handled = self
+                        .codec
+                        .check_references(&frame.header, keeps_failed)
+                        .and_then(|()| match picture {
                             None => self.handle_show_existing_frame(
                                 frame.header.frame_to_show_map_idx,
                                 timestamp,
+                                keeps_failed,
                             ),
                             Some(picture) => self.handle_frame(&frame, picture),
                         });

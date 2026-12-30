@@ -74,7 +74,7 @@ impl StatelessVp9DecoderBackend for HostBackend {
         timestamp: u64,
         alloc_cb: &mut dyn FnMut() -> Option<HostFrame>,
     ) -> NewPictureResult<PendingPicture> {
-        Self::pending_picture(timestamp, alloc_cb)
+        self.pending_picture(timestamp, alloc_cb)
     }
 
     fn submit_picture(
@@ -113,7 +113,7 @@ impl StatelessAV1DecoderBackend for HostBackend {
         timestamp: u64,
         alloc_cb: &mut dyn FnMut() -> Option<HostFrame>,
     ) -> NewPictureResult<PendingPicture> {
-        Self::pending_picture(timestamp, alloc_cb)
+        self.pending_picture(timestamp, alloc_cb)
     }
 
     fn begin_picture(
@@ -141,6 +141,10 @@ impl StatelessAV1DecoderBackend for HostBackend {
 
     fn submit_picture(&mut self, picture: PendingPicture) -> StatelessBackendResult<HostHandle> {
         self.submit(picture)
+    }
+
+    fn fail_picture(&mut self, picture: &mut PendingPicture, why: &str) {
+        picture.mark_failed(why);
     }
 }
 

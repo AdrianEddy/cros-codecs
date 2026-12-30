@@ -25,13 +25,13 @@ use crate::decoder::stateless::StatelessVideoDecoder;
 use crate::decoder::BlockingMode;
 
 /// What [`name_references`] asks about a slice.
-pub(super) struct SliceReferences<'a> {
+pub(crate) struct SliceReferences<'a> {
     /// The unit of the stream the slice is in.
-    pub(super) unit: usize,
+    pub(crate) unit: usize,
     /// The list 0 it has with no command, all of it.
-    pub(super) list0: Vec<&'a DpbEntry<HostHandle>>,
+    pub(crate) list0: Vec<&'a DpbEntry<HostHandle>>,
     /// How many entries of it the slice uses.
-    pub(super) active: usize,
+    pub(crate) active: usize,
 }
 
 /// `stream` with each P and B slice's list 0 stated by commands: the pictures `names` answers, in
@@ -39,7 +39,7 @@ pub(super) struct SliceReferences<'a> {
 /// uses, in their order, a decode of the whole stream is the same as before.
 ///
 /// The slices keep their headers alone, for the host backend, which reads no slice data.
-pub(super) fn name_references(
+pub(crate) fn name_references(
     stream: &mut Stream,
     names: impl for<'a> Fn(&SliceReferences<'a>) -> Option<Vec<&'a DpbEntry<HostHandle>>>,
 ) {

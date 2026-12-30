@@ -3913,6 +3913,72 @@ impl Parser {
         Ok(fh)
     }
 
+    /// If `obu` is a `FrameHeader` OBU with `show_existing_frame == 1` (and no frame is currently
+    /// in progress), validates its `show_existing_frame` syntax elements and trailing bits and
+    /// returns `Ok(Some(frame_to_show_map_idx))`.
+    ///
+    /// Returns `Ok(None)` for other OBU types, `reduced_still_picture_header` sequences,
+    /// `FrameHeader` OBUs with `show_existing_frame == 0`, or redundant headers while
+    /// `seen_frame_header` is set.
+    #[cfg(feature = "backend")]
+    pub(crate) fn show_existing_frame_slot(&self, obu: &Obu) -> Result<Option<usize>, String> {
+        if self.seen_frame_header || !matches!(obu.header.obu_type, ObuType::FrameHeader) {
+            return Ok(None);
+        }
+        let seq = self.sequence()?;
+        if seq.reduced_still_picture_header {
+            return Ok(None);
+        }
+        let mut r = Reader::new(obu.as_ref());
+        if !r.0.read_bit()? {
+            return Ok(None);
+        }
+        let slot = r.0.read_bits::<u32>(3)? as usize;
+        if slot >= self.ref_info.len() {
+            return Err(format!("Invalid frame_to_show_map_idx {slot}"));
+        }
+
+        if seq.decoder_model_info_present_flag && !seq.timing_info.equal_picture_interval {
+            let n = seq.decoder_model_info.frame_presentation_time_length_minus_1 as usize + 1;
+            let _frame_presentation_time = r.0.read_bits::<u32>(n)?;
+        }
+
+        if seq.frame_id_numbers_present_flag {
+            let id_len =
+                seq.additional_frame_id_length_minus_1 + seq.delta_frame_id_length_minus_2 + 3;
+            if id_len == 0 || id_len > 16 {
+                return Err(format!("Invalid id_len {}", id_len));
+            }
+            let _display_frame_id = r.0.read_bits::<u32>(id_len.try_into().unwrap())?;
+        }
+
+        Self::skip_and_check_trailing_bits(&mut r, obu)?;
+
+        Ok(Some(slot))
+    }
+
+    pub(crate) fn parse_tile_group_after_header<'a>(
+        &mut self,
+        obu: Obu<'a>,
+        header_bytes: usize,
+    ) -> Result<TileGroupObu<'a>, String> {
+        if header_bytes > obu.data.len() {
+            return Err(format!(
+                "Invalid frame OBU: header_bytes ({header_bytes}) exceeds OBU data length ({})",
+                obu.data.len()
+            ));
+        }
+        let tile_obu = Obu {
+            header: obu.header,
+            data: match obu.data {
+                Cow::Borrowed(d) => Cow::Borrowed(&d[header_bytes..]),
+                Cow::Owned(d) => Cow::Owned(d[header_bytes..].to_owned()),
+            },
+            bytes_used: obu.bytes_used,
+        };
+        self.parse_tile_group_obu(tile_obu)
+    }
+
     fn parse_tile_group_obu<'a>(&mut self, obu: Obu<'a>) -> Result<TileGroupObu<'a>, String> {
         let mut tg = TileGroupObu { obu, ..Default::default() };
 
@@ -4040,15 +4106,8 @@ impl Parser {
         }
 
         let frame_header_obu = self.parse_frame_header_obu(&obu)?;
-        let obu = Obu {
-            header: obu.header,
-            data: match obu.data {
-                Cow::Borrowed(d) => Cow::Borrowed(&d[frame_header_obu.header_bytes..]),
-                Cow::Owned(d) => Cow::Owned(d[frame_header_obu.header_bytes..].to_owned()),
-            },
-            bytes_used: obu.bytes_used,
-        };
-        let tile_group_obu = self.parse_tile_group_obu(obu)?;
+        let header_bytes = frame_header_obu.header_bytes;
+        let tile_group_obu = self.parse_tile_group_after_header(obu, header_bytes)?;
 
         Ok(FrameObu { header: frame_header_obu, tile_group: tile_group_obu })
     }
@@ -4077,6 +4136,13 @@ impl Parser {
 
             Ok(header)
         }
+    }
+
+    /// End the frame currently being parsed without resetting Annex-B temporal/frame unit framing
+    /// or `current_frame_id`, matching normal last-tile completion.
+    #[cfg(feature = "backend")]
+    pub(crate) fn finish_frame(&mut self) {
+        self.seen_frame_header = false;
     }
 
     /// Forget the frame being parsed and the rest of its temporal unit, which will not come: what

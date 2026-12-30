@@ -196,6 +196,12 @@ pub trait StatelessDecoderBackend {
     /// again refreshes every reference slot with it). Both handles may be held at
     /// once; the picture's memory is released when the last one goes.
     fn duplicate_handle(&self, handle: &Self::Handle, timestamp: u64) -> Self::Handle;
+
+    /// `true`: this backend returns handles for pictures that failed, and wants missing
+    /// references reported instead of refused.
+    fn keeps_failed_pictures(&self) -> bool {
+        false
+    }
 }
 
 /// Stateless video decoder interface.
@@ -556,6 +562,8 @@ fn clear_awaiting_format_event(event: &EventFd) {
     event.read().unwrap();
 }
 
+#[cfg(test)]
+mod failed_pictures_tests;
 #[cfg(test)]
 mod failed_submit_flush_tests;
 

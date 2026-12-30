@@ -26,6 +26,7 @@ use crate::codec::h264::parser::Slice;
 use crate::codec::h264::parser::SliceHeader;
 use crate::codec::h264::parser::Sps;
 use crate::codec::h264::picture::PictureData;
+use crate::decoder::stateless::h264::MissingRef;
 use crate::decoder::stateless::h264::StatelessH264DecoderBackend;
 use crate::decoder::stateless::h264::H264;
 use crate::decoder::stateless::host_backend::decode_units;
@@ -54,7 +55,7 @@ impl StatelessH264DecoderBackend for HostBackend {
         timestamp: u64,
         alloc_cb: &mut dyn FnMut() -> Option<HostFrame>,
     ) -> NewPictureResult<PendingPicture> {
-        Self::pending_picture(timestamp, alloc_cb)
+        self.pending_picture(timestamp, alloc_cb)
     }
 
     fn new_field_picture(
@@ -94,6 +95,14 @@ impl StatelessH264DecoderBackend for HostBackend {
 
     fn submit_picture(&mut self, picture: PendingPicture) -> StatelessBackendResult<HostHandle> {
         self.submit(picture)
+    }
+
+    fn fail_picture(&mut self, picture: &mut PendingPicture, why: &str) {
+        picture.mark_failed(why);
+    }
+
+    fn missing_reference(&mut self, picture: &mut PendingPicture, which: MissingRef) {
+        picture.add_missing_ref(which);
     }
 }
 

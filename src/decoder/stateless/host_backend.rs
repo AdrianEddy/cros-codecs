@@ -14,6 +14,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::decoder::stateless::h264::MissingRef;
 use crate::decoder::stateless::DecodeError;
 use crate::decoder::stateless::NewPictureError;
 use crate::decoder::stateless::NewPictureResult;
@@ -104,6 +105,11 @@ pub(super) struct HostPicture {
     pub(super) index: usize,
     pub(super) decoded_at: u64,
     pub(super) references: Vec<Option<Rc<HostPicture>>>,
+    pub(super) failed: bool,
+    pub(super) fail_reason: Option<String>,
+    pub(super) missing_refs: Vec<MissingRef>,
+    pub(super) hevc_present_pocs: Vec<i32>,
+    pub(super) hevc_missing_pocs: Vec<(i32, bool)>,
     frame: Arc<HostFrame>,
 }
 
@@ -147,6 +153,11 @@ pub(super) struct PendingPicture {
     timestamp: u64,
     frame: HostFrame,
     references: Vec<Option<Rc<HostPicture>>>,
+    failed: bool,
+    fail_reason: Option<String>,
+    missing_refs: Vec<MissingRef>,
+    hevc_present_pocs: Vec<i32>,
+    hevc_missing_pocs: Vec<(i32, bool)>,
 }
 
 impl PendingPicture {
@@ -158,6 +169,20 @@ impl PendingPicture {
         self.references
             .extend(references.into_iter().map(|r| r.map(|handle| Rc::clone(&handle.picture))));
     }
+
+    pub(super) fn mark_failed(&mut self, why: &str) {
+        self.failed = true;
+        self.fail_reason = Some(why.to_string());
+    }
+
+    pub(super) fn add_missing_ref(&mut self, which: MissingRef) {
+        self.missing_refs.push(which);
+    }
+
+    pub(super) fn record_hevc_rps(&mut self, present_pocs: Vec<i32>, missing_pocs: Vec<(i32, bool)>) {
+        self.hevc_present_pocs = present_pocs;
+        self.hevc_missing_pocs = missing_pocs;
+    }
 }
 
 #[derive(Default)]
@@ -166,11 +191,19 @@ pub(super) struct HostBackend {
     /// The size of every sequence published ([`Self::negotiate`]), in order.
     negotiated: Vec<Resolution>,
     decoded: Cell<usize>,
+    /// How many times `new_picture` succeeded in allocating a surface.
+    allocated: Cell<usize>,
     /// Whether the next submit fails ([`Self::fail_next_submit`]).
     fail_next_submit: Cell<bool>,
+    /// Opt-in F11b mode: keeps failed pictures and reports missing references.
+    keeps_failed_pictures: bool,
 }
 
 impl HostBackend {
+    pub(super) fn with_failed_pictures() -> Self {
+        Self { keeps_failed_pictures: true, ..Default::default() }
+    }
+
     /// Publish a sequence of `width` x `height` pictures that holds
     /// `min_num_frames` of them.
     pub(super) fn negotiate(&mut self, width: u32, height: u32, min_num_frames: usize) {
@@ -185,22 +218,36 @@ impl HostBackend {
     }
 
     pub(super) fn pending_picture(
+        &self,
         timestamp: u64,
         alloc_cb: &mut dyn FnMut() -> Option<HostFrame>,
     ) -> NewPictureResult<PendingPicture> {
         let frame = alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?;
-        Ok(PendingPicture { timestamp, frame, references: Vec::new() })
+        self.allocated.set(self.allocated.get() + 1);
+        Ok(PendingPicture {
+            timestamp,
+            frame,
+            references: Vec::new(),
+            failed: false,
+            fail_reason: None,
+            missing_refs: Vec::new(),
+            hevc_present_pocs: Vec::new(),
+            hevc_missing_pocs: Vec::new(),
+        })
     }
 
     /// Number the picture and hand out its handle, unless this submit was asked
-    /// to fail ([`Self::fail_next_submit`]): then the picture is dropped, as a
-    /// hardware backend whose driver refused the decode drops it, and the
-    /// submit answers an error.
-    pub(super) fn submit(&self, picture: PendingPicture) -> StatelessBackendResult<HostHandle> {
+    /// to fail ([`Self::fail_next_submit`]): when `keeps_failed_pictures` is false,
+    /// the picture is dropped and the submit answers an error; when true, it
+    /// returns a failed handle.
+    pub(super) fn submit(&self, mut picture: PendingPicture) -> StatelessBackendResult<HostHandle> {
         if self.fail_next_submit.replace(false) {
-            return Err(StatelessBackendError::Other(anyhow::anyhow!(
-                "the host backend failed this submit, as asked"
-            )));
+            if !self.keeps_failed_pictures {
+                return Err(StatelessBackendError::Other(anyhow::anyhow!(
+                    "the host backend failed this submit, as asked"
+                )));
+            }
+            picture.mark_failed("the host backend failed this submit, as asked");
         }
         let index = self.decoded.get();
         self.decoded.set(index + 1);
@@ -209,6 +256,11 @@ impl HostBackend {
                 index,
                 decoded_at: picture.timestamp,
                 references: picture.references,
+                failed: picture.failed,
+                fail_reason: picture.fail_reason,
+                missing_refs: picture.missing_refs,
+                hevc_present_pocs: picture.hevc_present_pocs,
+                hevc_missing_pocs: picture.hevc_missing_pocs,
                 frame: Arc::new(picture.frame),
             }),
             timestamp: picture.timestamp,
@@ -230,6 +282,11 @@ impl HostBackend {
     pub(super) fn submitted(&self) -> usize {
         self.decoded.get()
     }
+
+    /// How many surfaces were allocated via `new_picture`.
+    pub(super) fn allocated(&self) -> usize {
+        self.allocated.get()
+    }
 }
 
 impl StatelessDecoderBackend for HostBackend {
@@ -245,6 +302,10 @@ impl StatelessDecoderBackend for HostBackend {
 
     fn duplicate_handle(&self, handle: &HostHandle, timestamp: u64) -> HostHandle {
         HostHandle { picture: Rc::clone(&handle.picture), timestamp }
+    }
+
+    fn keeps_failed_pictures(&self) -> bool {
+        self.keeps_failed_pictures
     }
 }
 

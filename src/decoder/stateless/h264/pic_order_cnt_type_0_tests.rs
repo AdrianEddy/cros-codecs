@@ -47,7 +47,7 @@ fn picture(field: Field, lsb: i32, delta: i32) -> PictureData {
 fn order_cnts(state: &mut State, mut pic: PictureData) -> anyhow::Result<(i32, i32)> {
     state.compute_pic_order_count(&mut pic, &sps())?;
     let order_cnts = (pic.top_field_order_cnt, pic.bottom_field_order_cnt);
-    state.handle_memory_management_ops(&mut pic)?;
+    state.handle_memory_management_ops(&mut pic, false)?;
     state.prev_ref_pic_info.fill(&pic);
     Ok(order_cnts)
 }
@@ -151,5 +151,5 @@ fn mmco_5_with_counts_too_far_apart_is_an_error() {
     pic.ref_pic_marking.inner =
         vec![RefPicMarkingInner { memory_management_control_operation: 5, ..Default::default() }];
 
-    assert!(state.handle_memory_management_ops(&mut pic).is_err());
+    assert!(state.handle_memory_management_ops(&mut pic, false).is_err());
 }
