@@ -1096,11 +1096,8 @@ where
 
         let max_dpb_frames = sps.max_dpb_frames();
         let interlaced = !sps.frame_mbs_only_flag;
-        let max_num_order_frames = sps.max_num_order_frames() as usize;
-        let max_num_reorder_frames =
-            if max_num_order_frames > max_dpb_frames { 0 } else { max_num_order_frames };
 
-        self.dpb.set_limits(max_dpb_frames, max_num_reorder_frames);
+        self.dpb.set_limits(max_dpb_frames, sps.max_num_reorder_frames());
         self.dpb.set_interlaced(interlaced);
     }
 }
@@ -1214,6 +1211,7 @@ where
         } else {
             self.add_to_ready_queue(pic, handle);
         }
+        self.ready_queue.extend(self.codec.dpb.bump_reordered().into_iter().flatten());
 
         Ok(())
     }
@@ -1347,6 +1345,8 @@ where
         if let DecodingState::AwaitingFormat(_) = &self.decoding_state {
             return Err(DecodeError::CheckEvents);
         }
+        // A new SPS can change this limit without a new format.
+        self.codec.dpb.set_max_num_reorder_frames(pps.sps.max_num_reorder_frames());
 
         if slice.nalu.header.idr_pic_flag {
             self.codec.reference_failed = false;
@@ -1862,9 +1862,13 @@ where
         if let Some(cur_pic) = self.codec.current_pic.take() {
             self.finish_picture(cur_pic)?;
         }
-        self.ready_queue.extend(self.codec.dpb.output_all().into_iter().flatten());
 
         Ok(())
+    }
+
+    fn output_due(&mut self, due: &mut dyn FnMut(u64) -> bool) {
+        let pics = self.codec.dpb.output_due(|handle| due(handle.timestamp()));
+        self.ready_queue.extend(pics.into_iter().flatten());
     }
 
     fn next_event(&mut self) -> Option<DecoderEvent<B::Handle>> {

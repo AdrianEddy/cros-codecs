@@ -1622,11 +1622,14 @@ where
         if let Some(cur_pic) = self.codec.current_pic.take() {
             self.finish_picture(cur_pic)?;
         }
-        while let Some(pic) = self.codec.dpb.bump(false) {
-            self.ready_queue.push(pic.1);
-        }
 
         Ok(())
+    }
+
+    fn output_due(&mut self, due: &mut dyn FnMut(u64) -> bool) {
+        while self.codec.dpb.first_for_output().is_some_and(|pic| due(pic.1.timestamp())) {
+            self.ready_queue.extend(self.codec.dpb.bump(false).map(|pic| pic.1));
+        }
     }
 
     fn next_event(&mut self) -> Option<DecoderEvent<B::Handle>> {

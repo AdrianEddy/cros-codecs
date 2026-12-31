@@ -110,6 +110,8 @@ pub(super) struct HostPicture {
     pub(super) missing_refs: Vec<MissingRef>,
     pub(super) hevc_present_pocs: Vec<i32>,
     pub(super) hevc_missing_pocs: Vec<(i32, bool)>,
+    /// Where the picture stands in output order: its coded video sequence and its order count.
+    pub(super) order: Cell<(u32, i32)>,
     frame: Arc<HostFrame>,
 }
 
@@ -158,6 +160,9 @@ pub(super) struct PendingPicture {
     missing_refs: Vec<MissingRef>,
     hevc_present_pocs: Vec<i32>,
     hevc_missing_pocs: Vec<(i32, bool)>,
+    order: (u32, i32),
+    /// The first field, where this is the second one of a frame.
+    first_field: Option<Rc<HostPicture>>,
 }
 
 impl PendingPicture {
@@ -195,6 +200,8 @@ pub(super) struct HostBackend {
     allocated: Cell<usize>,
     /// Whether the next submit fails ([`Self::fail_next_submit`]).
     fail_next_submit: Cell<bool>,
+    /// How many coded video sequences have begun ([`Self::place`]).
+    sequences: Cell<u32>,
     /// Opt-in F11b mode: keeps failed pictures and reports missing references.
     keeps_failed_pictures: bool,
 }
@@ -233,7 +240,37 @@ impl HostBackend {
             missing_refs: Vec::new(),
             hevc_present_pocs: Vec::new(),
             hevc_missing_pocs: Vec::new(),
+            order: (0, 0),
+            first_field: None,
         })
+    }
+
+    /// The second field of the frame that `first_field` shows, decoded into the same surface.
+    pub(super) fn second_field(&self, timestamp: u64, first_field: &HostHandle) -> PendingPicture {
+        PendingPicture {
+            timestamp,
+            frame: HostFrame,
+            references: Vec::new(),
+            failed: false,
+            fail_reason: None,
+            missing_refs: Vec::new(),
+            hevc_present_pocs: Vec::new(),
+            hevc_missing_pocs: Vec::new(),
+            order: (0, 0),
+            first_field: Some(Rc::clone(&first_field.picture)),
+        }
+    }
+
+    /// Note where `picture` stands in output order: at `order_count` of the sequence before it,
+    /// or of the one it begins.
+    pub(super) fn place(
+        &self,
+        picture: &mut PendingPicture,
+        begins_sequence: bool,
+        order_count: i32,
+    ) {
+        self.sequences.set(self.sequences.get() + u32::from(begins_sequence));
+        picture.order = (self.sequences.get(), order_count);
     }
 
     /// Number the picture and hand out its handle, unless this submit was asked
@@ -249,6 +286,11 @@ impl HostBackend {
             }
             picture.mark_failed("the host backend failed this submit, as asked");
         }
+        if let Some(first_field) = picture.first_field {
+            let (first, second) = (first_field.order.get(), picture.order);
+            first_field.order.set(if first.0 == second.0 { first.min(second) } else { second });
+            return Ok(HostHandle { picture: first_field, timestamp: picture.timestamp });
+        }
         let index = self.decoded.get();
         self.decoded.set(index + 1);
         Ok(HostHandle {
@@ -261,6 +303,7 @@ impl HostBackend {
                 missing_refs: picture.missing_refs,
                 hevc_present_pocs: picture.hevc_present_pocs,
                 hevc_missing_pocs: picture.hevc_missing_pocs,
+                order: Cell::new(picture.order),
                 frame: Arc::new(picture.frame),
             }),
             timestamp: picture.timestamp,

@@ -74,6 +74,14 @@ impl<T> DpbEntry<T> {
             Field::Top | Field::Bottom => matches!(pic.field_rank(), FieldRank::First(..)),
         }
     }
+
+    /// Whether this is a field to be output whose frame has no second one so far.
+    fn awaits_second_field(&self) -> bool {
+        let pic = self.pic.borrow();
+        self.needed_for_output
+            && !matches!(pic.field, Field::Frame)
+            && matches!(pic.field_rank(), FieldRank::Single)
+    }
 }
 
 pub struct Dpb<T> {
@@ -182,6 +190,11 @@ impl<T: Clone> Dpb<T> {
     /// Get a reference to the dpb's max num pics.
     pub fn max_num_pics(&self) -> usize {
         self.max_num_pics
+    }
+
+    /// Set how many frames may precede one in decoding order and follow it in output order.
+    pub fn set_max_num_reorder_frames(&mut self, max_num_reorder_frames: usize) {
+        self.max_num_reorder_frames = max_num_reorder_frames;
     }
 
     // Returns the number of reference frames, counting the first field only if
@@ -445,13 +458,8 @@ impl<T: Clone> Dpb<T> {
     pub fn clear(&mut self) {
         debug!("Clearing the DPB");
 
-        let max_num_pics = self.max_num_pics;
-        let interlaced = self.interlaced;
-
-        *self = Default::default();
-
-        self.max_num_pics = max_num_pics;
-        self.interlaced = interlaced;
+        // The limits are the sequence's, not the pictures'.
+        self.entries.clear();
     }
 
     /// Returns an iterator of short term refs.
@@ -508,7 +516,9 @@ impl<T: Clone> Dpb<T> {
     /// Bumps the DPB if needed. DPB bumping is described on C.4.5.3.
     pub fn bump_as_needed(&mut self, current_pic: &PictureData) -> Vec<Option<T>> {
         let mut pics = vec![];
-        while self.needs_bumping(current_pic) && self.len() >= self.max_num_reorder_frames {
+        // C.4.4: what the current picture's marking released leaves the DPB before it is measured.
+        self.remove_unused();
+        while self.needs_bumping(current_pic) {
             match self.bump() {
                 Some(pic) => pics.push(pic),
                 None => return pics,
@@ -516,6 +526,54 @@ impl<T: Clone> Dpb<T> {
             self.remove_unused();
         }
 
+        pics
+    }
+
+    /// The field whose second one can still follow: only the picture stored last.
+    fn open_field(&self) -> Option<&DpbEntry<T>> {
+        self.entries.last().filter(|entry| entry.awaits_second_field())
+    }
+
+    /// The picture that comes first in output order of those waiting. `None` where that is a frame
+    /// whose second field is still to come: nothing may overtake it.
+    fn first_for_output(&self) -> Option<&DpbEntry<T>> {
+        let first = self.find_lowest_poc_for_bumping()?;
+        let overtakes = self
+            .open_field()
+            .is_some_and(|f| f.pic.borrow().pic_order_cnt < first.pic.borrow().pic_order_cnt);
+        (!overtakes).then_some(first)
+    }
+
+    /// Output the pictures that no later one can precede any more.
+    ///
+    /// E.2.1 bounds the frames that precede another in decoding order and follow it in output
+    /// order by `max_num_reorder_frames`. So once more than that many wait, a frame still to come
+    /// can't precede the first of them: it would precede them all. C.4.5.3 keeps them until the
+    /// DPB is full, which is the same order, later.
+    pub fn bump_reordered(&mut self) -> Vec<Option<T>> {
+        let mut pics = vec![];
+        loop {
+            let waiting = self.entries.iter().filter(|entry| entry.is_bumpable()).count()
+                + usize::from(self.open_field().is_some());
+            if waiting <= self.max_num_reorder_frames || self.first_for_output().is_none() {
+                return pics;
+            }
+            pics.extend(self.bump());
+            self.remove_unused();
+        }
+    }
+
+    /// Output the waiting pictures in output order for as long as `due` says that the next one's
+    /// turn has come.
+    pub fn output_due(&mut self, mut due: impl FnMut(&T) -> bool) -> Vec<Option<T>> {
+        let mut pics = vec![];
+        while self
+            .first_for_output()
+            .is_some_and(|entry| entry.decoded_frame.as_ref().is_none_or(&mut due))
+        {
+            pics.extend(self.bump());
+            self.remove_unused();
+        }
         pics
     }
 
@@ -1394,3 +1452,7 @@ mod mmco_5_tests;
 #[cfg(test)]
 #[path = "dpb_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "output_tests.rs"]
+mod output_tests;

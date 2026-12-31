@@ -292,7 +292,7 @@ pub fn h265_parameter_sets(v: &H265HeaderValues) -> Result<H265Sets, HeaderError
 
     let mut sps_max_dec_pic_buffering_minus1 = [0u8; 7];
     sps_max_dec_pic_buffering_minus1[0] = v.refs;
-    let mut sps_max_latency_increase_plus1 = [0u8; 7];
+    let mut sps_max_latency_increase_plus1 = [0u32; 7];
     sps_max_latency_increase_plus1[0] = 1;
 
     let vps = Rc::new(h265::Vps {

@@ -66,7 +66,7 @@ impl StatelessH265DecoderBackend for HostBackend {
     fn begin_picture(
         &mut self,
         picture: &mut PendingPicture,
-        _picture_data: &PictureData,
+        picture_data: &PictureData,
         _sps: &Sps,
         _pps: &Pps,
         _dpb: &Dpb<HostHandle>,
@@ -104,6 +104,9 @@ impl StatelessH265DecoderBackend for HostBackend {
                 present_handles.push(None);
             }
         }
+        // 8.3.1: the order counts are those of a coded video sequence.
+        let begins = picture_data.nalu_type.is_irap() && picture_data.no_rasl_output_flag;
+        self.place(picture, begins, picture_data.pic_order_cnt_val);
         picture.name_references(present_handles);
         picture.record_hevc_rps(present_pocs, missing_pocs);
         Ok(())

@@ -116,24 +116,14 @@ impl<T: Clone> Dpb<T> {
 
     /// Whether the DPB needs bumping. See C.5.2.2.
     pub fn needs_bumping(&mut self, sps: &Sps) -> bool {
-        let num_needed_for_output = self.pictures().filter(|pic| pic.needed_for_output).count();
+        let highest_tid = usize::from(sps.max_sub_layers_minus1);
+        let max_dec_pic_buffering = usize::from(sps.max_dec_pic_buffering_minus1[highest_tid]) + 1;
 
-        let highest_tid = sps.max_sub_layers_minus1;
-        let max_num_reorder_pics = sps.max_num_reorder_pics[usize::from(highest_tid)];
-        let max_latency_increase_plus1 = sps.max_latency_increase_plus1[usize::from(highest_tid)];
-        let pic_over_max_latency = self.pictures().find(|pic| {
-            pic.needed_for_output && pic.pic_latency_cnt >= i32::from(max_latency_increase_plus1)
-        });
-        let max_dec_pic_buffering =
-            usize::from(sps.max_dec_pic_buffering_minus1[usize::from(highest_tid)]) + 1;
-
-        num_needed_for_output > max_num_reorder_pics.into()
-            || (max_latency_increase_plus1 != 0 && pic_over_max_latency.is_some())
-            || self.entries().len() >= max_dec_pic_buffering
+        self.needs_additional_bumping(sps) || self.entries().len() >= max_dec_pic_buffering
     }
 
-    /// Find the lowest POC in the DPB that can be bumped.
-    fn find_lowest_poc_for_bumping(&self) -> Option<DpbEntry<T>> {
+    /// The picture that comes first in output order of those waiting.
+    pub fn first_for_output(&self) -> Option<DpbEntry<T>> {
         let lowest = self
             .pictures()
             .filter(|pic| pic.needed_for_output)
@@ -150,7 +140,7 @@ impl<T: Clone> Dpb<T> {
 
     /// See C.5.2.4 "Bumping process".
     pub fn bump(&mut self, flush: bool) -> Option<DpbEntry<T>> {
-        let handle = self.find_lowest_poc_for_bumping()?;
+        let handle = self.first_for_output()?;
         let mut pic = handle.0.borrow_mut();
 
         pic.needed_for_output = false;
@@ -177,17 +167,18 @@ impl<T: Clone> Dpb<T> {
     /// See C.5.2.3. Happens when we are done decoding the picture.
     pub fn needs_additional_bumping(&mut self, sps: &Sps) -> bool {
         let num_needed_for_output = self.pictures().filter(|pic| pic.needed_for_output).count();
-        let highest_tid = sps.max_sub_layers_minus1;
+        let highest_tid = usize::from(sps.max_sub_layers_minus1);
 
-        let max_num_reorder_pics = sps.max_num_reorder_pics[usize::from(highest_tid)];
-        let max_latency_increase_plus1 = sps.max_latency_increase_plus1[usize::from(highest_tid)];
+        let max_num_reorder_pics = u32::from(sps.max_num_reorder_pics[highest_tid]);
+        // SpsMaxLatencyPictures (7-9); 0 states no limit.
+        let max_latency_pictures = sps.max_latency_increase_plus1[highest_tid]
+            .checked_sub(1)
+            .map(|increase| max_num_reorder_pics.saturating_add(increase));
 
-        let pic_over_max_latency = self.pictures().find(|pic| {
-            pic.needed_for_output && pic.pic_latency_cnt >= i32::from(max_latency_increase_plus1)
-        });
-
-        num_needed_for_output > max_num_reorder_pics.into()
-            || (max_latency_increase_plus1 != 0 && pic_over_max_latency.is_some())
+        num_needed_for_output > max_num_reorder_pics as usize
+            || max_latency_pictures.is_some_and(|max| {
+                self.pictures().any(|pic| pic.needed_for_output && pic.pic_latency_cnt >= max)
+            })
     }
 
     /// Clears the DPB, dropping all the pictures.
@@ -236,14 +227,21 @@ impl<T: Clone> Dpb<T> {
             pic.needed_for_output = false;
         }
 
+        let (shown, order_count) = (pic.pic_output_flag, pic.pic_order_cnt_val);
+
         // C.3.4.
         // After all the slices of the current picture have been decoded, this
         // picture is marked as "used for short-term reference".
         pic.set_reference(Reference::ShortTerm);
         drop(pic);
 
-        for mut pic in self.pictures_mut() {
-            pic.pic_latency_cnt += 1;
+        // C.5.2.3: the pictures shown before one that was decoded before them.
+        if shown {
+            for mut pic in self.pictures_mut() {
+                if pic.needed_for_output && pic.pic_order_cnt_val > order_count {
+                    pic.pic_latency_cnt += 1;
+                }
+            }
         }
 
         self.entries.push(DpbEntry(picture, handle));
@@ -274,3 +272,7 @@ impl<T: Clone> std::fmt::Debug for Dpb<T> {
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "output_tests.rs"]
+mod output_tests;

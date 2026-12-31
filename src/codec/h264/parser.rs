@@ -965,26 +965,23 @@ impl Sps {
         max_dpb_frames
     }
 
-    pub fn max_num_order_frames(&self) -> u32 {
+    /// How many frames, complementary field pairs or non-paired fields may precede one in decoding
+    /// order and follow it in output order: `max_num_reorder_frames`, as stated or as E.2.1
+    /// infers it, and none for picture order count type 2, whose output order is the decoding
+    /// order (8.2.1.3).
+    pub fn max_num_reorder_frames(&self) -> usize {
         let vui = &self.vui_parameters;
-        let present = self.vui_parameters_present_flag && vui.bitstream_restriction_flag;
+        let intra_only =
+            matches!(self.profile_idc, 44 | 86 | 100 | 110 | 122 | 244) && self.constraint_set3_flag;
 
-        if present {
-            vui.max_num_reorder_frames
+        if self.pic_order_cnt_type == 2 {
+            0
+        } else if self.vui_parameters_present_flag && vui.bitstream_restriction_flag {
+            (vui.max_num_reorder_frames as usize).min(self.max_dpb_frames())
+        } else if intra_only {
+            0
         } else {
-            let profile = self.profile_idc;
-            if (profile == 44
-                || profile == 86
-                || profile == 100
-                || profile == 110
-                || profile == 122
-                || profile == 244)
-                && self.constraint_set3_flag
-            {
-                0
-            } else {
-                self.max_dpb_frames() as u32
-            }
+            self.max_dpb_frames()
         }
     }
 }

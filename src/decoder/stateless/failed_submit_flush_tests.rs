@@ -11,7 +11,7 @@
 //!
 //! H.264 and H.265, each on the host-only backend (`host_backend`), which decodes nothing,
 //! numbers the pictures it is asked for and fails one submit when asked, fed one NAL unit at a
-//! time: `64x64-I-P-B-P.h264` and `64x64-I-P-B-P.h265`, whose last picture is still pending when
+//! time: `64x64-I-P-B-P-high.h264` and `64x64-I-P-B-P.h265`, whose last picture is still pending when
 //! the flush comes, with pictures before it held in the DPB.
 
 use std::io::Cursor;
@@ -202,7 +202,7 @@ where
 
 #[test]
 fn an_h264_flush_after_a_failed_submit_drains_and_resets() {
-    let units = h264_units(include_bytes!("../../codec/h264/test_data/64x64-I-P-B-P.h264"));
+    let units = h264_units(include_bytes!("../../codec/h264/test_data/64x64-I-P-B-P-high.h264"));
     a_flush_after_a_failed_submit_drains_and_resets::<H264>(&units);
 }
 

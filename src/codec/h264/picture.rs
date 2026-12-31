@@ -293,7 +293,7 @@ impl PictureData {
     }
 
     /// Set this picture's first field.
-    fn set_first_field_to(&mut self, other_field: &Rc<RefCell<Self>>) {
+    pub(super) fn set_first_field_to(&mut self, other_field: &Rc<RefCell<Self>>) {
         self.field_rank = FieldRank::Second(other_field.clone());
     }
 

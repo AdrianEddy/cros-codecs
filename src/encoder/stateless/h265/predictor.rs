@@ -168,7 +168,7 @@ pub(crate) fn build_parameter_sets(
     let mut max_dec_pic_buffering_minus1 = [0u8; 7];
     max_dec_pic_buffering_minus1[0] = 1;
     let max_num_reorder_pics = [0u8; 7];
-    let max_latency_increase_plus1 = [0u8; 7];
+    let max_latency_increase_plus1 = [0u32; 7];
 
     let log2_max_poc_lsb_minus4 = log2_max_poc_lsb_minus4(limit);
 

@@ -853,7 +853,7 @@ pub struct Sps {
     /// with PicOutputFlag equal to 1 in the CVS in output order and follow that
     /// picture with PicOutputFlag equal to 1 in decoding order when HighestTid
     /// is equal to i.
-    pub max_latency_increase_plus1: [u8; 7],
+    pub max_latency_increase_plus1: [u32; 7],
     /// min_luma_coding_block_size_minus3 plus 3 specifies the minimum luma
     /// coding block size.
     pub log2_min_luma_coding_block_size_minus3: u8,

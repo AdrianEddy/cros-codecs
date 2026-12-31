@@ -31,7 +31,7 @@ pub struct PictureData {
     // Internal state.
     pub first_picture_after_eos: bool,
     reference: Reference,
-    pub pic_latency_cnt: i32,
+    pub pic_latency_cnt: u32,
     pub needed_for_output: bool,
     pub short_term_ref_pic_set_size_bits: u32,
 }

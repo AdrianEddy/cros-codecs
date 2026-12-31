@@ -25,6 +25,7 @@ use crate::codec::h264::parser::Pps;
 use crate::codec::h264::parser::Slice;
 use crate::codec::h264::parser::SliceHeader;
 use crate::codec::h264::parser::Sps;
+use crate::codec::h264::picture::IsIdr;
 use crate::codec::h264::picture::PictureData;
 use crate::decoder::stateless::h264::MissingRef;
 use crate::decoder::stateless::h264::StatelessH264DecoderBackend;
@@ -60,21 +61,32 @@ impl StatelessH264DecoderBackend for HostBackend {
 
     fn new_field_picture(
         &mut self,
-        _timestamp: u64,
-        _first_field: &HostHandle,
+        timestamp: u64,
+        first_field: &HostHandle,
     ) -> NewPictureResult<PendingPicture> {
-        unreachable!("the stream codes frames")
+        Ok(self.second_field(timestamp, first_field))
     }
 
     fn start_picture(
         &mut self,
-        _picture: &mut PendingPicture,
-        _picture_data: &PictureData,
+        picture: &mut PendingPicture,
+        picture_data: &PictureData,
         _sps: &Sps,
         _pps: &Pps,
         _dpb: &Dpb<HostHandle>,
         _hdr: &SliceHeader,
     ) -> StatelessBackendResult<()> {
+        // 8.2.1: the order counts start over at an IDR picture, and at one with operation 5, which
+        // is at 0 from then on.
+        let resets = picture_data
+            .ref_pic_marking
+            .inner
+            .iter()
+            .any(|marking| marking.memory_management_control_operation == 5);
+        let idr =
+            matches!(picture_data.is_idr, IsIdr::Yes { .. }) && !picture_data.is_second_field();
+        let order_count = if resets { 0 } else { picture_data.pic_order_cnt };
+        self.place(picture, idr || resets, order_count);
         Ok(())
     }
 

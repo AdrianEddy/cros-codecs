@@ -2,10 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A client that finishes each access unit has its picture before it feeds the next: one picture
-//! a unit, in decoding order, whatever the stream says of its reordering, and the references of
-//! the pictures after it stay. Without it the same units output nothing until a later one shows
-//! the picture whole, which is what the first assertion pins.
+//! A client that finishes each access unit, and says that its picture's turn has come, has it
+//! before it feeds the next: one picture a unit, in decoding order, whatever the stream says of
+//! its reordering, and the references of the pictures after it stay. Without it the same units
+//! output nothing until a later one shows the picture whole, which is what the first assertion
+//! pins.
 //!
 //! H.264 and H.265 on the host-only backend (`host_backend`), fed one NAL unit at a time.
 
@@ -147,6 +148,7 @@ where
         }
         if finish {
             decoder.finish_access_unit().expect("the unit is whole");
+            decoder.output_due(&mut |_| true);
             ready.extend(take_handles(&mut decoder));
         }
         after_each.push(ready);
@@ -253,6 +255,7 @@ fn h264_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
             feed_nalu(&mut decoder, 0, bytes, &mut ready).expect("prefix + first slice");
         }
         decoder.finish_access_unit().expect("finish truncated reference picture");
+        decoder.output_due(&mut |_| true);
         ready.extend(take_handles(&mut decoder));
         assert_eq!(ready.len(), 1);
         assert_eq!(decoder.backend.submitted(), 1);
@@ -308,6 +311,7 @@ fn h264_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
                 feed_nalu(&mut decoder, idx as u64, bytes, &mut ready).expect("clean AU");
             }
             decoder.finish_access_unit().expect("finish clean AU");
+            decoder.output_due(&mut |_| true);
             ready.extend(take_handles(&mut decoder));
         }
         let cont_pos = access_units[non_ref_au]
@@ -318,6 +322,7 @@ fn h264_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
             feed_nalu(&mut decoder, non_ref_au as u64, bytes, &mut ready).expect("first slice");
         }
         decoder.finish_access_unit().expect("finish truncated non-ref picture");
+        decoder.output_due(&mut |_| true);
         ready.extend(take_handles(&mut decoder));
         let submitted_before = decoder.backend.submitted();
 
@@ -335,6 +340,7 @@ fn h264_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
                 .expect("next picture decodes cleanly");
         }
         decoder.finish_access_unit().expect("finish next picture");
+        decoder.output_due(&mut |_| true);
         ready.extend(take_handles(&mut decoder));
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].timestamp(), (non_ref_au + 1) as u64);
@@ -439,6 +445,7 @@ fn h265_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
         feed_nalu(&mut decoder, 0, unit, &mut ready).expect("IDR AU");
     }
     decoder.finish_access_unit().expect("finish IDR");
+    decoder.output_due(&mut |_| true);
     ready.extend(take_handles(&mut decoder));
     assert_eq!(ready.len(), 1);
 
@@ -446,6 +453,7 @@ fn h265_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
     ready.clear();
     feed_nalu(&mut decoder, 1, &synth(&first_slice_1), &mut ready).expect("pic 1 slice 0");
     decoder.finish_access_unit().expect("finish pic 1");
+    decoder.output_due(&mut |_| true);
     ready.extend(take_handles(&mut decoder));
     assert_eq!(ready.len(), 1);
     let submitted = decoder.backend.submitted();
@@ -465,6 +473,7 @@ fn h265_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
     ready.clear();
     feed_nalu(&mut decoder, 2, &synth(&first_slice_2), &mut ready).expect("pic 2 slice 0");
     decoder.finish_access_unit().expect("finish pic 2");
+    decoder.output_due(&mut |_| true);
     ready.extend(take_handles(&mut decoder));
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].timestamp(), 2);
@@ -478,7 +487,7 @@ fn h265_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
     assert_eq!(decoder.backend.submitted(), submitted + 1);
 }
 
-/// `finish_access_unit()` on H.264 immediately releases non-reference entries from the DPB so
+/// `output_due()` on H.264 immediately releases non-reference entries from the DPB so
 /// their frame handles are not pinned until the next picture arrives, while keeping references.
 #[test]
 fn h264_finish_access_unit_releases_non_reference_dpb_entries() {
@@ -508,6 +517,7 @@ fn h264_finish_access_unit_releases_non_reference_dpb_entries() {
                 feed_nalu(&mut decoder, pic_idx, unit, &mut ready).expect("clean AU");
             }
             decoder.finish_access_unit().expect("finish AU");
+            decoder.output_due(&mut |_| true);
             ready.extend(take_handles(&mut decoder));
             assert_eq!(ready.len(), 1);
             let strong = Rc::strong_count(&ready[0].picture);

@@ -250,14 +250,12 @@ pub trait StatelessVideoDecoder {
     /// [`next_event`]: StatelessVideoDecoder::next_event
     fn flush(&mut self) -> Result<(), DecodeError>;
 
-    /// Finish the access unit whose every unit has been passed to [`decode`], and make its picture
-    /// and those waiting for output ready.
+    /// Submit the picture of the access unit whose every unit has been passed to [`decode`], which
+    /// otherwise sees that it is whole at the first unit of the next one.
     ///
-    /// [`decode`] sees that a picture is whole at the first unit of the next one, and outputs it
-    /// once the stream's reorder limits say no earlier one can follow. Both cost a live stream
-    /// time: its next unit is a frame away. A client that knows where its access units end, and
-    /// that the stream's output order is its decoding order, calls this after each. References
-    /// stay in place, and decoding goes on with the next unit.
+    /// Outputs what the stream's reorder limits then allow, in the same order as without the call.
+    /// A field is submitted too; its frame comes out with the second one, in this access unit or
+    /// the next. A slice that continues the picture after this call is refused as a loss.
     ///
     /// Does nothing for a codec whose units hold whole frames.
     ///
@@ -265,6 +263,16 @@ pub trait StatelessVideoDecoder {
     fn finish_access_unit(&mut self) -> Result<(), DecodeError> {
         Ok(())
     }
+
+    /// Output the decoded pictures that wait for their turn, in output order, for as long as `due`
+    /// answers `true` for the timestamp of the next one.
+    ///
+    /// For a client that knows more than the stream's limits say: that no picture still to come
+    /// precedes that one in output order, from a container's index for instance, or because the
+    /// stream doesn't reorder. References stay in place, and decoding goes on with the next unit.
+    ///
+    /// Does nothing for a codec whose pictures never wait.
+    fn output_due(&mut self, _due: &mut dyn FnMut(u64) -> bool) {}
 
     fn stream_info(&self) -> Option<&StreamInfo>;
 
@@ -336,6 +344,10 @@ where
 
     fn finish_access_unit(&mut self) -> Result<(), DecodeError> {
         self.0.finish_access_unit()
+    }
+
+    fn output_due(&mut self, due: &mut dyn FnMut(u64) -> bool) {
+        self.0.output_due(due)
     }
 
     fn stream_info(&self) -> Option<&StreamInfo> {
@@ -575,6 +587,9 @@ mod host_backend;
 
 #[cfg(test)]
 mod lost_reference_tests;
+
+#[cfg(test)]
+mod output_order_tests;
 
 #[cfg(test)]
 mod refused_unit_tests;
