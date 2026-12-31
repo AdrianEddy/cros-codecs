@@ -4,7 +4,6 @@
 
 use std::cell::Ref;
 use std::cell::RefCell;
-use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -279,6 +278,9 @@ pub(crate) struct NegotiatedSequence {
     pub(crate) context: Rc<Context>,
 }
 
+/// What [`VaapiBackend::on_submit`] calls.
+type OnSubmit<V> = Box<dyn Fn(&VaapiDecodedHandle<V>)>;
+
 pub struct VaapiBackend<V: VideoFrame> {
     pub display: Rc<Display>,
     /// `None` until the first sequence header is negotiated. No VA config or context
@@ -288,7 +290,7 @@ pub struct VaapiBackend<V: VideoFrame> {
     sequence: Option<NegotiatedSequence>,
     // TODO: We should try to support context reuse
     _supports_context_reuse: bool,
-    _phantom_data: PhantomData<V>,
+    on_submit: Option<OnSubmit<V>>,
 }
 
 /// Maps a stream `RT_FORMAT` to the [`DecodedFormat`] of the native
@@ -325,13 +327,25 @@ impl<V: VideoFrame> VaapiBackend<V> {
     /// A backend on `display` that has created nothing yet: its VA config and context
     /// are created by [`Self::new_sequence`], once a sequence header states the profile,
     /// RT format and coded size they must have.
-    pub(crate) fn new(display: Rc<libva::Display>, supports_context_reuse: bool) -> Self {
+    pub fn new(display: Rc<libva::Display>, supports_context_reuse: bool) -> Self {
         Self {
             display,
             sequence: None,
             _supports_context_reuse: supports_context_reuse,
-            _phantom_data: Default::default(),
+            on_submit: None,
         }
+    }
+
+    /// Have `seen` called with the handle of each picture as it is submitted.
+    ///
+    /// The decoder drops a picture when nothing refers to it any more, which can be before its
+    /// decode is done, and it doesn't tell its client of one that is never output: a hidden AV1 or
+    /// VP9 frame, or a reference that a flush leaves behind. The frame then goes back to where it
+    /// came from while the GPU still writes it. A client that reuses its frames keeps a clone of
+    /// each handle until [`is_ready`](DecodedHandleTrait::is_ready) says that the decode is done.
+    pub fn on_submit(mut self, seen: impl Fn(&VaapiDecodedHandle<V>) + 'static) -> Self {
+        self.on_submit = Some(Box::new(seen));
+        self
     }
 
     /// The decode context of the current sequence.
@@ -433,7 +447,11 @@ impl<V: VideoFrame> VaapiBackend<V> {
         // The unit that decoded the picture shows it, unless the picture is hidden
         // and a later unit shows it (`duplicate_handle`).
         let timestamp = picture.state.timestamp();
-        Ok(VaapiDecodedHandle { picture: Rc::new(RefCell::new(picture)), timestamp })
+        let handle = VaapiDecodedHandle { picture: Rc::new(RefCell::new(picture)), timestamp };
+        if let Some(seen) = &self.on_submit {
+            seen(&handle);
+        }
+        Ok(handle)
     }
 }
 
