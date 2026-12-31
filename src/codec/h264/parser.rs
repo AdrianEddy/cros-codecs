@@ -970,19 +970,26 @@ impl Sps {
     /// infers it, and none for picture order count type 2, whose output order is the decoding
     /// order (8.2.1.3).
     pub fn max_num_reorder_frames(&self) -> usize {
-        let vui = &self.vui_parameters;
-        let intra_only =
-            matches!(self.profile_idc, 44 | 86 | 100 | 110 | 122 | 244) && self.constraint_set3_flag;
+        let intra_only = matches!(self.profile_idc, 44 | 86 | 100 | 110 | 122 | 244)
+            && self.constraint_set3_flag;
 
-        if self.pic_order_cnt_type == 2 {
+        if self.pic_order_cnt_type == 2 || intra_only && !self.states_bitstream_restrictions() {
             0
-        } else if self.vui_parameters_present_flag && vui.bitstream_restriction_flag {
-            (vui.max_num_reorder_frames as usize).min(self.max_dpb_frames())
-        } else if intra_only {
-            0
+        } else if self.states_bitstream_restrictions() {
+            (self.vui_parameters.max_num_reorder_frames as usize).min(self.max_dpb_frames())
         } else {
             self.max_dpb_frames()
         }
+    }
+
+    /// Whether the SPS itself says that frames are reordered. One that says nothing doesn't, though
+    /// they may be.
+    pub fn states_reordering(&self) -> bool {
+        self.states_bitstream_restrictions() && self.max_num_reorder_frames() > 0
+    }
+
+    fn states_bitstream_restrictions(&self) -> bool {
+        self.vui_parameters_present_flag && self.vui_parameters.bitstream_restriction_flag
     }
 }
 

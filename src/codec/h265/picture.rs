@@ -34,6 +34,9 @@ pub struct PictureData {
     pub pic_latency_cnt: u32,
     pub needed_for_output: bool,
     pub short_term_ref_pic_set_size_bits: u32,
+
+    /// The timestamp the picture was decoded under.
+    pub timestamp: u64,
 }
 
 impl PictureData {
@@ -46,6 +49,7 @@ impl PictureData {
     /// correctly initialize the POC values. A picture whose POC leaves the 32 bits
     /// that clause bounds it to is an error.
     pub fn new_from_slice(
+        timestamp: u64,
         slice: &Slice,
         first_picture_in_bitstream: bool,
         first_picture_after_eos: bool,
@@ -144,6 +148,7 @@ impl PictureData {
             pic_latency_cnt: 0,
             needed_for_output: false,
             short_term_ref_pic_set_size_bits: hdr.st_rps_bits,
+            timestamp,
         })
     }
 

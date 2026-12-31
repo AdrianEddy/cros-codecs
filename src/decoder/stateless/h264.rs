@@ -63,6 +63,7 @@ use crate::codec::h264::picture::IsIdr;
 use crate::codec::h264::picture::PictureData;
 use crate::codec::h264::picture::RcPictureData;
 use crate::codec::h264::picture::Reference;
+use crate::codec::output_order::OutputOrder;
 use crate::decoder::stateless::DecodeError;
 use crate::decoder::stateless::DecodingState;
 use crate::decoder::stateless::NewPictureResult;
@@ -607,19 +608,6 @@ where
         Ok(())
     }
 
-    /// Returns an iterator of the handles of the frames that need to be bumped into the ready
-    /// queue.
-    fn bump_as_needed(&mut self, current_pic: &PictureData) -> impl Iterator<Item = H> {
-        self.dpb.bump_as_needed(current_pic).into_iter().flatten()
-    }
-
-    /// Returns an iterator of the handles of all the frames still present in the DPB.
-    fn drain(&mut self) -> impl Iterator<Item = H> {
-        let pics = self.dpb.drain();
-
-        pics.into_iter().flatten()
-    }
-
     /// Find the first field for the picture started by `slice`, if any.
     fn find_first_field(
         &self,
@@ -1094,11 +1082,9 @@ where
     fn apply_sps(&mut self, sps: &Sps) {
         self.negotiation_info = NegotiationInfo::from(sps);
 
-        let max_dpb_frames = sps.max_dpb_frames();
-        let interlaced = !sps.frame_mbs_only_flag;
-
-        self.dpb.set_limits(max_dpb_frames, sps.max_num_reorder_frames());
-        self.dpb.set_interlaced(interlaced);
+        self.dpb.set_limits(sps.max_dpb_frames(), sps.max_num_reorder_frames());
+        self.dpb.set_reordering(sps);
+        self.dpb.set_interlaced(!sps.frame_mbs_only_flag);
     }
 }
 
@@ -1136,17 +1122,16 @@ where
             self.finish_picture(cur_pic)?;
         }
 
-        self.ready_queue.extend(self.codec.drain());
+        self.codec.dpb.drain(&mut self.ready_queue);
 
         Ok(())
     }
 
     /// Adds picture to the ready queue if it could not be added to the DPB.
     fn add_to_ready_queue(&mut self, pic: PictureData, handle: B::Handle) {
-        if matches!(pic.field, Field::Frame) {
+        if matches!(pic.field, Field::Frame) || pic.is_second_field() {
+            self.codec.dpb.rule.output(pic.pic_order_cnt);
             self.ready_queue.push(handle);
-        } else if let FieldRank::Second(..) = pic.field_rank() {
-            self.ready_queue.push(handle)
         }
     }
 
@@ -1180,7 +1165,8 @@ where
         }
 
         // Bump the DPB as per C.4.5.3 to cover clauses 1, 4, 5 and 6.
-        self.ready_queue.extend(self.codec.bump_as_needed(&pic));
+        self.codec.dpb.note_decoded(&pic);
+        self.codec.dpb.bump_as_needed(&pic, &mut self.ready_queue);
 
         // C.4.5.1, C.4.5.2
         // If the current decoded picture is the second field of a complementary
@@ -1211,7 +1197,7 @@ where
         } else {
             self.add_to_ready_queue(pic, handle);
         }
-        self.ready_queue.extend(self.codec.dpb.bump_reordered().into_iter().flatten());
+        self.codec.dpb.output_ready(&mut self.ready_queue);
 
         Ok(())
     }
@@ -1261,7 +1247,7 @@ where
 
             self.codec.dpb.sliding_window_marking(&mut pic, sps);
 
-            self.ready_queue.extend(self.codec.bump_as_needed(&pic));
+            self.codec.dpb.bump_as_needed(&pic, &mut self.ready_queue);
 
             if self.codec.dpb.interlaced() {
                 let (first_field, second_field) = PictureData::split_frame(pic);
@@ -1308,6 +1294,11 @@ where
                 // inferred to be equal to 1, all frame buffers in the DPB are
                 // emptied without output of the pictures they contain, and DPB
                 // fullness is set to 0.
+                //
+                // Those that came out before this picture was seen stay out, and
+                // the client's order can let them go sooner than the stream
+                // does: with an index, all that it lists before this one are out
+                // by now.
                 self.codec.dpb.clear();
             }
         } else if self.codec.dpb.is_empty() {
@@ -1345,8 +1336,7 @@ where
         if let DecodingState::AwaitingFormat(_) = &self.decoding_state {
             return Err(DecodeError::CheckEvents);
         }
-        // A new SPS can change this limit without a new format.
-        self.codec.dpb.set_max_num_reorder_frames(pps.sps.max_num_reorder_frames());
+        self.codec.dpb.set_reordering(&pps.sps);
 
         if slice.nalu.header.idr_pic_flag {
             self.codec.reference_failed = false;
@@ -1849,6 +1839,7 @@ where
         self.codec.prev_ref_pic_info.restart_order_count();
         self.codec.prev_pic_info.restart_order_count();
         self.codec.entry_pic_order_cnt = None;
+        self.codec.dpb.rule.restart();
         self.decoding_state = DecodingState::Reset;
 
         Ok(())
@@ -1862,13 +1853,14 @@ where
         if let Some(cur_pic) = self.codec.current_pic.take() {
             self.finish_picture(cur_pic)?;
         }
+        // What the client said since the last picture was finished can be enough for others.
+        self.codec.dpb.output_ready(&mut self.ready_queue);
 
         Ok(())
     }
 
-    fn output_due(&mut self, due: &mut dyn FnMut(u64) -> bool) {
-        let pics = self.codec.dpb.output_due(|handle| due(handle.timestamp()));
-        self.ready_queue.extend(pics.into_iter().flatten());
+    fn set_output_order(&mut self, order: OutputOrder) {
+        self.codec.dpb.set_output_order(order);
     }
 
     fn next_event(&mut self) -> Option<DecoderEvent<B::Handle>> {

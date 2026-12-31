@@ -52,6 +52,7 @@ use crate::codec::h265::parser::Sps;
 use crate::codec::h265::parser::MAX_PPS_COUNT;
 use crate::codec::h265::picture::PictureData;
 use crate::codec::h265::picture::Reference;
+use crate::codec::output_order::OutputOrder;
 use crate::decoder::stateless::DecodeError;
 use crate::decoder::stateless::DecodingState;
 use crate::decoder::stateless::NewPictureResult;
@@ -129,11 +130,6 @@ pub trait StatelessH265DecoderBackend:
 pub enum RefPicListEntry<T> {
     CurrentPicture(PictureData),
     DpbEntry(DpbEntry<T>),
-}
-
-enum BumpingType {
-    BeforeDecoding,
-    AfterDecoding,
 }
 
 enum RenegotiationType<'a> {
@@ -618,6 +614,9 @@ pub struct H265DecoderState<H: DecodedHandle, P> {
 
     /// The current active SPS id.
     cur_sps_id: u8,
+    /// The SPS of the last picture begun. The parser can hold another one under its id by the time
+    /// that picture is finished.
+    active_sps: Option<Rc<Sps>>,
 
     /// Used to identify first picture in decoding order or first picture that
     /// follows an EOS NALU.
@@ -660,6 +659,7 @@ where
             rps: Default::default(),
             dpb: Default::default(),
             cur_sps_id: Default::default(),
+            active_sps: None,
             first_picture_after_eos: true,
             first_picture_in_bitstream: true,
             prev_tid_0_pic: Default::default(),
@@ -1015,17 +1015,7 @@ where
             self.finish_picture(cur_pic)?;
         }
 
-        let pics = self.codec.dpb.drain();
-
-        log::debug!(
-            "Adding POCs {:?} to the ready queue while draining",
-            pics.iter().map(|p| p.0.borrow().pic_order_cnt_val).collect::<Vec<_>>()
-        );
-
-        log::trace!("{:#?}", pics.iter().map(|p| p.0.borrow()).collect::<Vec<_>>());
-
-        self.ready_queue.extend(pics.into_iter().map(|h| h.1));
-        self.codec.dpb.clear();
+        self.codec.dpb.drain(&mut self.ready_queue);
 
         Ok(())
     }
@@ -1048,51 +1038,17 @@ where
         self.codec.rps.num_poc_st_foll = Default::default();
     }
 
-    /// Bumps the DPB if needed.
-    fn bump_as_needed(
-        &mut self,
-        bumping_type: BumpingType,
-    ) -> anyhow::Result<Vec<DpbEntry<B::Handle>>> {
-        let mut pics = vec![];
-
-        let needs_bumping = match bumping_type {
-            BumpingType::BeforeDecoding => Dpb::<B::Handle>::needs_bumping,
-            BumpingType::AfterDecoding => Dpb::<B::Handle>::needs_additional_bumping,
-        };
-
-        let sps = self.codec.parser.get_sps(self.codec.cur_sps_id).context("Invalid SPS id")?;
-
-        while needs_bumping(&mut self.codec.dpb, sps) {
-            match self.codec.dpb.bump(false) {
-                Some(pic) => pics.push(pic),
-                None => return Ok(pics),
-            }
-        }
-
-        Ok(pics)
-    }
-
     // See C.5.2.2
-    fn update_dpb_before_decoding(&mut self, cur_pic: &PictureData) -> anyhow::Result<()> {
-        if cur_pic.nalu_type.is_irap()
-            && cur_pic.no_rasl_output_flag
-            && !self.codec.first_picture_after_eos
-        {
+    fn update_dpb_before_decoding(
+        &mut self,
+        cur_pic: &PictureData,
+        sps: &Sps,
+    ) -> anyhow::Result<()> {
+        if cur_pic.nalu_type.is_irap() && cur_pic.no_rasl_output_flag {
             // Empty by now where the picture has them discarded (`begin_picture`).
             self.drain()?;
         } else {
-            self.codec.dpb.remove_unused();
-            let bumped = self.bump_as_needed(BumpingType::BeforeDecoding)?;
-
-            log::debug!(
-                "Adding POCs {:?} to the ready queue before decoding",
-                bumped.iter().map(|p| p.0.borrow().pic_order_cnt_val).collect::<Vec<_>>()
-            );
-
-            log::trace!("{:#?}", bumped.iter().map(|p| p.0.borrow()).collect::<Vec<_>>());
-
-            let bumped = bumped.into_iter().map(|p| p.1).collect::<Vec<_>>();
-            self.ready_queue.extend(bumped);
+            self.codec.dpb.output_before_decoding(sps, &mut self.ready_queue);
         }
 
         Ok(())
@@ -1109,6 +1065,7 @@ where
         self.update_current_set_ids(slice.header.pic_parameter_set_id)?;
 
         let pic = PictureData::new_from_slice(
+            timestamp,
             slice,
             self.codec.first_picture_in_bitstream,
             self.codec.first_picture_after_eos,
@@ -1118,7 +1075,9 @@ where
         .map_err(|err| anyhow!("invalid stream: {err}"))?;
 
         // C.5.2.2: the pictures waiting for output are discarded. Before renegotiating, which
-        // outputs all that the DPB holds.
+        // outputs all that the DPB holds. Those that came out before this picture was seen stay out,
+        // and the client's order can let them go sooner than the stream does: with an index, all that
+        // it lists before this one are out by now.
         if pic.no_output_of_prior_pics_flag {
             self.codec.dpb.clear();
         }
@@ -1163,7 +1122,8 @@ where
             .clone();
 
         self.decode_rps(slice, &pps.sps, &pic)?;
-        self.update_dpb_before_decoding(&pic)?;
+        self.update_dpb_before_decoding(&pic, &pps.sps)?;
+        self.codec.active_sps = Some(Rc::clone(&pps.sps));
 
         self.backend.begin_picture(
             &mut backend_pic,
@@ -1243,21 +1203,12 @@ where
 
         // First store the current picture in the DPB, only then we should
         // decide whether to bump.
+        let sps = self.codec.active_sps.as_ref().context("no picture was begun")?;
         self.codec
             .dpb
-            .store_picture(Rc::new(RefCell::new(pic)), handle)
+            .store_picture(Rc::new(RefCell::new(pic)), handle, sps)
             .map_err(|err| anyhow!(err))?;
-        let bumped = self.bump_as_needed(BumpingType::AfterDecoding)?;
-
-        log::debug!(
-            "Adding POCs {:?} to the ready queue after decoding",
-            bumped.iter().map(|p| p.0.borrow().pic_order_cnt_val).collect::<Vec<_>>()
-        );
-
-        log::trace!("{:#?}", bumped.iter().map(|p| p.0.borrow()).collect::<Vec<_>>());
-
-        let bumped = bumped.into_iter().map(|p| p.1).collect::<Vec<_>>();
-        self.ready_queue.extend(bumped);
+        self.codec.dpb.output_ready(sps, &mut self.ready_queue);
 
         Ok(())
     }
@@ -1609,6 +1560,7 @@ where
         self.codec.skip_slices = false;
         self.codec.last_independent_slice_header = None;
         self.codec.pending_pps.clear();
+        self.codec.dpb.rule.restart();
 
         Ok(())
     }
@@ -1622,14 +1574,16 @@ where
         if let Some(cur_pic) = self.codec.current_pic.take() {
             self.finish_picture(cur_pic)?;
         }
+        // What the client said since the last picture was finished can be enough for others.
+        if let Some(sps) = &self.codec.active_sps {
+            self.codec.dpb.output_ready(sps, &mut self.ready_queue);
+        }
 
         Ok(())
     }
 
-    fn output_due(&mut self, due: &mut dyn FnMut(u64) -> bool) {
-        while self.codec.dpb.first_for_output().is_some_and(|pic| due(pic.1.timestamp())) {
-            self.ready_queue.extend(self.codec.dpb.bump(false).map(|pic| pic.1));
-        }
+    fn set_output_order(&mut self, order: OutputOrder) {
+        self.codec.dpb.set_output_order(order);
     }
 
     fn next_event(&mut self) -> Option<DecoderEvent<B::Handle>> {

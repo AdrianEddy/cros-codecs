@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A client that finishes each access unit, and says that its picture's turn has come, has it
-//! before it feeds the next: one picture a unit, in decoding order, whatever the stream says of
+//! A client that finishes each access unit, and says that pictures are shown in decoding order,
+//! has each before it feeds the next: one picture a unit, in decoding order, whatever the stream says of
 //! its reordering, and the references of the pictures after it stay. Without it the same units
 //! output nothing until a later one shows the picture whole, which is what the first assertion
 //! pins.
@@ -13,6 +13,7 @@
 use std::io::Cursor;
 use std::rc::Rc;
 
+use crate::codec::output_order::OutputOrder;
 use crate::decoder::stateless::h264::H264;
 use crate::decoder::stateless::h265::H265;
 use crate::decoder::stateless::host_backend::HostBackend;
@@ -139,6 +140,9 @@ where
     let mut decoder =
         StatelessDecoder::<C, HostBackend>::new(HostBackend::default(), BlockingMode::Blocking)
             .expect("a decoder on the host backend");
+    if finish {
+        decoder.set_output_order(OutputOrder::Decoding);
+    }
     let mut after_each = Vec::new();
     for access_unit in units.chunk_by(|a, b| a.picture == b.picture) {
         let mut ready = Vec::new();
@@ -148,7 +152,6 @@ where
         }
         if finish {
             decoder.finish_access_unit().expect("the unit is whole");
-            decoder.output_due(&mut |_| true);
             ready.extend(take_handles(&mut decoder));
         }
         after_each.push(ready);
@@ -250,12 +253,12 @@ fn h264_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
             BlockingMode::Blocking,
         )
         .expect("a decoder on the host backend");
+        decoder.set_output_order(OutputOrder::Decoding);
         let mut ready = Vec::new();
         for (_, _, _, bytes) in &access_units[0][..cont_pos_0] {
             feed_nalu(&mut decoder, 0, bytes, &mut ready).expect("prefix + first slice");
         }
         decoder.finish_access_unit().expect("finish truncated reference picture");
-        decoder.output_due(&mut |_| true);
         ready.extend(take_handles(&mut decoder));
         assert_eq!(ready.len(), 1);
         assert_eq!(decoder.backend.submitted(), 1);
@@ -305,13 +308,13 @@ fn h264_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
             BlockingMode::Blocking,
         )
         .expect("a decoder on the host backend");
+        decoder.set_output_order(OutputOrder::Decoding);
         let mut ready = Vec::new();
         for (idx, au) in access_units[..non_ref_au].iter().enumerate() {
             for (_, _, _, bytes) in au {
                 feed_nalu(&mut decoder, idx as u64, bytes, &mut ready).expect("clean AU");
             }
             decoder.finish_access_unit().expect("finish clean AU");
-            decoder.output_due(&mut |_| true);
             ready.extend(take_handles(&mut decoder));
         }
         let cont_pos = access_units[non_ref_au]
@@ -322,7 +325,6 @@ fn h264_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
             feed_nalu(&mut decoder, non_ref_au as u64, bytes, &mut ready).expect("first slice");
         }
         decoder.finish_access_unit().expect("finish truncated non-ref picture");
-        decoder.output_due(&mut |_| true);
         ready.extend(take_handles(&mut decoder));
         let submitted_before = decoder.backend.submitted();
 
@@ -340,7 +342,6 @@ fn h264_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
                 .expect("next picture decodes cleanly");
         }
         decoder.finish_access_unit().expect("finish next picture");
-        decoder.output_due(&mut |_| true);
         ready.extend(take_handles(&mut decoder));
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].timestamp(), (non_ref_au + 1) as u64);
@@ -440,12 +441,12 @@ fn h265_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
     let mut decoder =
         StatelessDecoder::<H265, HostBackend>::new(HostBackend::default(), BlockingMode::Blocking)
             .expect("a decoder on the host backend");
+    decoder.set_output_order(OutputOrder::Decoding);
     let mut ready = Vec::new();
     for unit in &idr_au {
         feed_nalu(&mut decoder, 0, unit, &mut ready).expect("IDR AU");
     }
     decoder.finish_access_unit().expect("finish IDR");
-    decoder.output_due(&mut |_| true);
     ready.extend(take_handles(&mut decoder));
     assert_eq!(ready.len(), 1);
 
@@ -453,7 +454,6 @@ fn h265_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
     ready.clear();
     feed_nalu(&mut decoder, 1, &synth(&first_slice_1), &mut ready).expect("pic 1 slice 0");
     decoder.finish_access_unit().expect("finish pic 1");
-    decoder.output_due(&mut |_| true);
     ready.extend(take_handles(&mut decoder));
     assert_eq!(ready.len(), 1);
     let submitted = decoder.backend.submitted();
@@ -473,7 +473,6 @@ fn h265_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
     ready.clear();
     feed_nalu(&mut decoder, 2, &synth(&first_slice_2), &mut ready).expect("pic 2 slice 0");
     decoder.finish_access_unit().expect("finish pic 2");
-    decoder.output_due(&mut |_| true);
     ready.extend(take_handles(&mut decoder));
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].timestamp(), 2);
@@ -487,7 +486,7 @@ fn h265_continuation_slice_after_finish_access_unit_is_skipped_and_reported() {
     assert_eq!(decoder.backend.submitted(), submitted + 1);
 }
 
-/// `output_due()` on H.264 immediately releases non-reference entries from the DPB so
+/// `finish_access_unit()` on H.264 immediately releases non-reference entries from the DPB so
 /// their frame handles are not pinned until the next picture arrives, while keeping references.
 #[test]
 fn h264_finish_access_unit_releases_non_reference_dpb_entries() {
@@ -499,6 +498,7 @@ fn h264_finish_access_unit_releases_non_reference_dpb_entries() {
     let mut decoder =
         StatelessDecoder::<H264, HostBackend>::new(HostBackend::default(), BlockingMode::Blocking)
             .expect("a decoder on the host backend");
+    decoder.set_output_order(OutputOrder::Decoding);
 
     let mut cur_au: Vec<Vec<u8>> = Vec::new();
     let mut cur_ref = false;
@@ -517,7 +517,6 @@ fn h264_finish_access_unit_releases_non_reference_dpb_entries() {
                 feed_nalu(&mut decoder, pic_idx, unit, &mut ready).expect("clean AU");
             }
             decoder.finish_access_unit().expect("finish AU");
-            decoder.output_due(&mut |_| true);
             ready.extend(take_handles(&mut decoder));
             assert_eq!(ready.len(), 1);
             let strong = Rc::strong_count(&ready[0].picture);
@@ -562,6 +561,7 @@ fn finish_access_unit_outside_decoding_state_is_noop() {
         let mut decoder =
             StatelessDecoder::<C, HostBackend>::new(HostBackend::default(), BlockingMode::Blocking)
                 .expect("a decoder on the host backend");
+        decoder.set_output_order(OutputOrder::Decoding);
 
         // AwaitingStreamInfo
         decoder.finish_access_unit().expect("noop before stream info");

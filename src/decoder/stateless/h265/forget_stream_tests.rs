@@ -30,6 +30,7 @@ use crate::decoder::stateless::host_backend::HostBackend;
 use crate::decoder::stateless::host_backend::HostFrame;
 use crate::decoder::stateless::host_backend::HostHandle;
 use crate::decoder::stateless::host_backend::PendingPicture;
+use crate::decoder::stateless::host_backend::Place;
 use crate::decoder::stateless::DecodeError;
 use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::StatelessBackendResult;
@@ -105,8 +106,14 @@ impl StatelessH265DecoderBackend for HostBackend {
             }
         }
         // 8.3.1: the order counts are those of a coded video sequence.
-        let begins = picture_data.nalu_type.is_irap() && picture_data.no_rasl_output_flag;
-        self.place(picture, begins, picture_data.pic_order_cnt_val);
+        let place = Place {
+            begins_sequence: picture_data.nalu_type.is_irap() && picture_data.no_rasl_output_flag,
+            order_count: picture_data.pic_order_cnt_val,
+            is_field: false,
+            shown: picture_data.pic_output_flag,
+            discards_prior: picture_data.no_output_of_prior_pics_flag,
+        };
+        self.place(picture, place);
         picture.name_references(present_handles);
         picture.record_hevc_rps(present_pocs, missing_pocs);
         Ok(())

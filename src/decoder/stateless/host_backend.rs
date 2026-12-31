@@ -11,6 +11,7 @@
 //! ([`HostBackend::fail_next_submit`]).
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -110,8 +111,6 @@ pub(super) struct HostPicture {
     pub(super) missing_refs: Vec<MissingRef>,
     pub(super) hevc_present_pocs: Vec<i32>,
     pub(super) hevc_missing_pocs: Vec<(i32, bool)>,
-    /// Where the picture stands in output order: its coded video sequence and its order count.
-    pub(super) order: Cell<(u32, i32)>,
     frame: Arc<HostFrame>,
 }
 
@@ -160,7 +159,6 @@ pub(super) struct PendingPicture {
     missing_refs: Vec<MissingRef>,
     hevc_present_pocs: Vec<i32>,
     hevc_missing_pocs: Vec<(i32, bool)>,
-    order: (u32, i32),
     /// The first field, where this is the second one of a frame.
     first_field: Option<Rc<HostPicture>>,
 }
@@ -190,6 +188,32 @@ impl PendingPicture {
     }
 }
 
+/// What a codec says of a picture's place in output order.
+pub(super) struct Place {
+    /// Whether it begins a coded video sequence, whose order counts start over.
+    pub(super) begins_sequence: bool,
+    pub(super) order_count: i32,
+    /// Whether it is one field of a frame.
+    pub(super) is_field: bool,
+    /// Whether it is to be shown at all.
+    pub(super) shown: bool,
+    /// Whether it has those waiting before it discarded (`no_output_of_prior_pics_flag`).
+    pub(super) discards_prior: bool,
+}
+
+/// A frame that the host backend was given to decode.
+#[derive(Clone, Debug)]
+pub(super) struct PlacedFrame {
+    pub(super) decoded_at: u64,
+    pub(super) second_field_at: Option<u64>,
+    /// Its coded video sequence, by number, and its order count.
+    pub(super) order: (u32, i32),
+    /// Both its fields came.
+    pub(super) whole: bool,
+    pub(super) shown: bool,
+    pub(super) discards_prior: bool,
+}
+
 #[derive(Default)]
 pub(super) struct HostBackend {
     stream_info: Option<StreamInfo>,
@@ -200,8 +224,8 @@ pub(super) struct HostBackend {
     allocated: Cell<usize>,
     /// Whether the next submit fails ([`Self::fail_next_submit`]).
     fail_next_submit: Cell<bool>,
-    /// How many coded video sequences have begun ([`Self::place`]).
-    sequences: Cell<u32>,
+    /// Every frame it was given, in decoding order ([`Self::place`]).
+    pub(super) placed: RefCell<Vec<PlacedFrame>>,
     /// Opt-in F11b mode: keeps failed pictures and reports missing references.
     keeps_failed_pictures: bool,
 }
@@ -240,7 +264,6 @@ impl HostBackend {
             missing_refs: Vec::new(),
             hevc_present_pocs: Vec::new(),
             hevc_missing_pocs: Vec::new(),
-            order: (0, 0),
             first_field: None,
         })
     }
@@ -256,21 +279,32 @@ impl HostBackend {
             missing_refs: Vec::new(),
             hevc_present_pocs: Vec::new(),
             hevc_missing_pocs: Vec::new(),
-            order: (0, 0),
             first_field: Some(Rc::clone(&first_field.picture)),
         }
     }
 
-    /// Note where `picture` stands in output order: at `order_count` of the sequence before it,
-    /// or of the one it begins.
-    pub(super) fn place(
-        &self,
-        picture: &mut PendingPicture,
-        begins_sequence: bool,
-        order_count: i32,
-    ) {
-        self.sequences.set(self.sequences.get() + u32::from(begins_sequence));
-        picture.order = (self.sequences.get(), order_count);
+    /// Note where `picture` stands in output order.
+    pub(super) fn place(&self, picture: &PendingPicture, place: Place) {
+        let mut placed = self.placed.borrow_mut();
+        let sequence = placed.last().map_or(0, |last| last.order.0) + u32::from(place.begins_sequence);
+        let order = (sequence, place.order_count);
+        match &picture.first_field {
+            Some(first_field) => {
+                let frame = &mut placed[first_field.index];
+                frame.whole = true;
+                // The lower count is the frame's, in the sequence of the second field.
+                frame.order = if frame.order.0 == order.0 { frame.order.min(order) } else { order };
+                frame.second_field_at = Some(picture.timestamp);
+            }
+            None => placed.push(PlacedFrame {
+                decoded_at: picture.timestamp,
+                second_field_at: None,
+                order,
+                whole: !place.is_field,
+                shown: place.shown,
+                discards_prior: place.discards_prior,
+            }),
+        }
     }
 
     /// Number the picture and hand out its handle, unless this submit was asked
@@ -287,8 +321,6 @@ impl HostBackend {
             picture.mark_failed("the host backend failed this submit, as asked");
         }
         if let Some(first_field) = picture.first_field {
-            let (first, second) = (first_field.order.get(), picture.order);
-            first_field.order.set(if first.0 == second.0 { first.min(second) } else { second });
             return Ok(HostHandle { picture: first_field, timestamp: picture.timestamp });
         }
         let index = self.decoded.get();
@@ -303,7 +335,6 @@ impl HostBackend {
                 missing_refs: picture.missing_refs,
                 hevc_present_pocs: picture.hevc_present_pocs,
                 hevc_missing_pocs: picture.hevc_missing_pocs,
-                order: Cell::new(picture.order),
                 frame: Arc::new(picture.frame),
             }),
             timestamp: picture.timestamp,

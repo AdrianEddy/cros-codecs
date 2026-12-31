@@ -1034,6 +1034,11 @@ impl Sps {
         max as usize
     }
 
+    /// Whether the SPS says that pictures are reordered.
+    pub fn states_reordering(&self) -> bool {
+        self.max_num_reorder_pics[usize::from(self.max_sub_layers_minus1)] > 0
+    }
+
     pub fn width(&self) -> u16 {
         self.pic_width_in_luma_samples
     }

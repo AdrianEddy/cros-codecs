@@ -25,6 +25,7 @@ use crate::codec::h264::parser::Pps;
 use crate::codec::h264::parser::Slice;
 use crate::codec::h264::parser::SliceHeader;
 use crate::codec::h264::parser::Sps;
+use crate::codec::h264::picture::Field;
 use crate::codec::h264::picture::IsIdr;
 use crate::codec::h264::picture::PictureData;
 use crate::decoder::stateless::h264::MissingRef;
@@ -35,6 +36,7 @@ use crate::decoder::stateless::host_backend::HostBackend;
 use crate::decoder::stateless::host_backend::HostFrame;
 use crate::decoder::stateless::host_backend::HostHandle;
 use crate::decoder::stateless::host_backend::PendingPicture;
+use crate::decoder::stateless::host_backend::Place;
 use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::StatelessBackendResult;
 use crate::decoder::stateless::StatelessDecoderBackendPicture;
@@ -85,8 +87,14 @@ impl StatelessH264DecoderBackend for HostBackend {
             .any(|marking| marking.memory_management_control_operation == 5);
         let idr =
             matches!(picture_data.is_idr, IsIdr::Yes { .. }) && !picture_data.is_second_field();
-        let order_count = if resets { 0 } else { picture_data.pic_order_cnt };
-        self.place(picture, idr || resets, order_count);
+        let place = Place {
+            begins_sequence: idr || resets,
+            order_count: if resets { 0 } else { picture_data.pic_order_cnt },
+            is_field: !matches!(picture_data.field, Field::Frame),
+            shown: true,
+            discards_prior: idr && picture_data.ref_pic_marking.no_output_of_prior_pics_flag,
+        };
+        self.place(picture, place);
         Ok(())
     }
 

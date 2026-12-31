@@ -44,6 +44,7 @@ use nix::sys::eventfd::EventFd;
 use crate::decoder::event_signal_stub::{Errno, EventFd};
 use thiserror::Error;
 
+use crate::codec::output_order::OutputOrder;
 use crate::decoder::BlockingMode;
 use crate::decoder::DecodedHandle;
 use crate::decoder::DecoderEvent;
@@ -251,11 +252,12 @@ pub trait StatelessVideoDecoder {
     fn flush(&mut self) -> Result<(), DecodeError>;
 
     /// Submit the picture of the access unit whose every unit has been passed to [`decode`], which
-    /// otherwise sees that it is whole at the first unit of the next one.
+    /// otherwise sees that it is whole at the first unit of the next one. The pictures whose turn
+    /// has come then are output.
     ///
-    /// Outputs what the stream's reorder limits then allow, in the same order as without the call.
-    /// A field is submitted too; its frame comes out with the second one, in this access unit or
-    /// the next. A slice that continues the picture after this call is refused as a loss.
+    /// Only for a client that is told where access units end: a slice that continues the picture
+    /// after this call is refused as a loss. A field is submitted too; its frame comes out with the
+    /// second one, in this access unit or the next.
     ///
     /// Does nothing for a codec whose units hold whole frames.
     ///
@@ -264,15 +266,15 @@ pub trait StatelessVideoDecoder {
         Ok(())
     }
 
-    /// Output the decoded pictures that wait for their turn, in output order, for as long as `due`
-    /// answers `true` for the timestamp of the next one.
+    /// Say what the client knows of the output order from now on. A flush keeps it, and forgets
+    /// what the pictures before it disproved.
     ///
-    /// For a client that knows more than the stream's limits say: that no picture still to come
-    /// precedes that one in output order, from a container's index for instance, or because the
-    /// stream doesn't reorder. References stay in place, and decoding goes on with the next unit.
+    /// A picture that came out isn't taken back. So one that the stream discards with
+    /// `no_output_of_prior_pics_flag` can be output all the same, if its turn came before the
+    /// picture with the flag did.
     ///
     /// Does nothing for a codec whose pictures never wait.
-    fn output_due(&mut self, _due: &mut dyn FnMut(u64) -> bool) {}
+    fn set_output_order(&mut self, _order: OutputOrder) {}
 
     fn stream_info(&self) -> Option<&StreamInfo>;
 
@@ -346,8 +348,8 @@ where
         self.0.finish_access_unit()
     }
 
-    fn output_due(&mut self, due: &mut dyn FnMut(u64) -> bool) {
-        self.0.output_due(due)
+    fn set_output_order(&mut self, order: OutputOrder) {
+        self.0.set_output_order(order)
     }
 
     fn stream_info(&self) -> Option<&StreamInfo> {
