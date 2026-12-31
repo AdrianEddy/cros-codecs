@@ -266,6 +266,22 @@ pub trait StatelessVideoDecoder {
         Ok(())
     }
 
+    /// Take in `unit`, one NAL unit, if it is a parameter set, and ignore it if not.
+    ///
+    /// For a client that passes over an access unit, while it waits for an entry point: the
+    /// parameter sets in it are in force from there on all the same. They are only stored. A
+    /// format they change is negotiated when a picture refers to them.
+    fn keep_parameter_set(&mut self, _unit: &[u8]) -> Result<(), DecodeError> {
+        Ok(())
+    }
+
+    /// Decoding begins at the next unit, with the parameter sets stored by then.
+    ///
+    /// By itself a new or flushed H.264 or H.265 decoder ignores the pictures until an SPS, or an
+    /// IDR picture after a flush. A client that knows the entry points needs neither: one can be a
+    /// recovery point or a CRA picture whose parameter sets came before.
+    fn begin_at_next_unit(&mut self) {}
+
     /// Say what the client knows of the output order from now on. A flush keeps it, and forgets
     /// what the pictures before it disproved.
     ///
@@ -350,6 +366,14 @@ where
 
     fn set_output_order(&mut self, order: OutputOrder) {
         self.0.set_output_order(order)
+    }
+
+    fn keep_parameter_set(&mut self, unit: &[u8]) -> Result<(), DecodeError> {
+        self.0.keep_parameter_set(unit)
+    }
+
+    fn begin_at_next_unit(&mut self) {
+        self.0.begin_at_next_unit()
     }
 
     fn stream_info(&self) -> Option<&StreamInfo> {

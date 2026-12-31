@@ -2328,6 +2328,9 @@ pub struct Parser {
     active_vpses: BTreeMap<u8, Rc<Vps>>,
     active_spses: BTreeMap<u8, Rc<Sps>>,
     active_ppses: BTreeMap<u8, Rc<Pps>>,
+    /// The unit of each PPS by its id, with the id of the SPS it names. A PPS refers to its SPS by
+    /// that id, so another SPS with the id changes what the PPS says, which is read again then.
+    pps_units: BTreeMap<u8, (u8, Nalu<'static>)>,
 }
 
 impl Parser {
@@ -3476,13 +3479,28 @@ impl Parser {
         );
 
         let key = sps.seq_parameter_set_id;
-        if !self.active_spses.contains_key(&key) && self.active_spses.len() >= MAX_SPS_COUNT {
-            return Err("Broken data: Number of active SPSs > MAX_SPS_COUNT".into());
+        // Most are sent again as they were.
+        if self.active_spses.get(&key).is_none_or(|active| **active != sps) {
+            self.active_spses.insert(key, Rc::new(sps));
+            self.reread_ppses(key);
         }
+        Ok(&self.active_spses[&key])
+    }
 
-        let sps = Rc::new(sps);
-        self.active_spses.remove(&key);
-        Ok(self.active_spses.entry(key).or_insert(sps))
+    /// Read the PPSs that name the SPS `sps_id` again, which has changed. One that doesn't go with
+    /// it can't be used until one of the two is sent again.
+    fn reread_ppses(&mut self, sps_id: u8) {
+        let units = std::mem::take(&mut self.pps_units);
+        for (pps_id, (_, unit)) in units.iter().filter(|(_, (named, _))| *named == sps_id) {
+            match self.read_pps(unit) {
+                Ok(pps) => drop(self.active_ppses.insert(*pps_id, Rc::new(pps))),
+                Err(err) => {
+                    log::debug!("PPS {pps_id} doesn't go with the new SPS {sps_id}: {err}");
+                    self.active_ppses.remove(pps_id);
+                }
+            }
+        }
+        self.pps_units = units;
     }
 
     fn parse_pps_scc_extension(pps: &mut Pps, sps: &Sps, r: &mut BitReader) -> Result<(), String> {
@@ -3610,6 +3628,17 @@ impl Parser {
 
     /// Parse a PPS NALU.
     pub fn parse_pps(&mut self, nalu: &Nalu) -> Result<&Pps, String> {
+        let pps = self.read_pps(nalu)?;
+        let key = pps.pic_parameter_set_id;
+        if self.active_ppses.get(&key).is_none_or(|active| **active != pps) {
+            self.pps_units.insert(key, (pps.seq_parameter_set_id, nalu.clone().into_owned()));
+            self.active_ppses.insert(key, Rc::new(pps));
+        }
+        Ok(&self.active_ppses[&key])
+    }
+
+    /// The PPS of `nalu`, read with the SPS it names.
+    fn read_pps(&self, nalu: &Nalu) -> Result<Pps, String> {
         if !matches!(nalu.header.type_, NaluType::PpsNut) {
             return Err(format!(
                 "Invalid NALU type, expected {:?}, got {:?}",
@@ -3824,14 +3853,7 @@ impl Parser {
 
         log::debug!("Parsed PPS({}), NAL size was {}", pps.pic_parameter_set_id, nalu.size);
 
-        let key = pps.pic_parameter_set_id;
-        if !self.active_ppses.contains_key(&key) && self.active_ppses.len() >= MAX_PPS_COUNT {
-            return Err("Broken Data: number of active PPSs > MAX_PPS_COUNT".into());
-        }
-
-        let pps = Rc::new(pps);
-        self.active_ppses.remove(&key);
-        Ok(self.active_ppses.entry(key).or_insert(pps))
+        Ok(pps)
     }
 
     fn parse_pred_weight_table(
@@ -4406,6 +4428,10 @@ impl Parser {
         self.active_ppses.get(&pps_id)
     }
 }
+
+#[cfg(test)]
+#[path = "parameter_set_tests.rs"]
+mod parameter_set_tests;
 
 #[cfg(test)]
 #[path = "nalu_type_tests.rs"]

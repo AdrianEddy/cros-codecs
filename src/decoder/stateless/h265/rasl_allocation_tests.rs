@@ -404,3 +404,50 @@ fn mid_stream_cra_decodes_rasl_and_post_eos_cra_drops_rasl_without_allocation() 
     assert_eq!(decoder.backend.allocated(), 5);
     assert_eq!(decoder.backend.submitted(), 5);
 }
+
+/// The parameter sets that come with a RASL picture that is dropped are in force after it. So are
+/// those of an access unit that the client doesn't feed, once it hands them over, and decoding
+/// begins at a CRA picture that brings none.
+#[test]
+fn the_parameter_sets_of_dropped_pictures_stay_in_force() {
+    let pps = base_pps();
+    let picture = |type_, pps: &Pps, lsb, refs: &[(i32, bool)]| {
+        let header = SliceHeader {
+            first_slice_segment_in_pic_flag: true,
+            pic_parameter_set_id: pps.pic_parameter_set_id,
+            type_: if refs.is_empty() { SliceType::I } else { SliceType::P },
+            pic_order_cnt_lsb: lsb,
+            short_term_ref_pic_set: st_rps(refs),
+            ..Default::default()
+        };
+        synth_slice(type_, &header, pps)
+    };
+    // PPSs that nothing but the dropped pictures' access units carry.
+    let [with_rasl, not_fed] = [1, 2].map(|id| Pps { pic_parameter_set_id: id, ..pps.clone() });
+    let [with_rasl_unit, not_fed_unit] =
+        [&with_rasl, &not_fed].map(|pps| sps_and_pps(pps).remove(1));
+
+    let mut decoder = new_decoder();
+    let (mut outputs, mut allocated) = (Vec::new(), 0);
+    let mut feed = |decoder: &mut Decoder, timestamp, unit: &[u8]| {
+        feed_unit_counting(decoder, timestamp, unit, &mut outputs, &mut allocated)
+            .expect("decodes");
+    };
+    for unit in &sps_and_pps(&pps) {
+        feed(&mut decoder, 0, unit);
+    }
+    feed(&mut decoder, 1, &picture(NaluType::CraNut, &pps, 8, &[]));
+    feed(&mut decoder, 2, &with_rasl_unit);
+    feed(&mut decoder, 2, &picture(NaluType::RaslN, &with_rasl, 4, &[(-4, true)]));
+    feed(&mut decoder, 3, &picture(NaluType::TrailR, &with_rasl, 12, &[(-4, true)]));
+
+    decoder.flush().expect("flush");
+    decoder.keep_parameter_set(&not_fed_unit).expect("a PPS");
+    let skipped = picture(NaluType::TrailR, &not_fed, 16, &[(-4, true)]);
+    decoder.keep_parameter_set(&skipped).expect("a slice is no parameter set");
+    decoder.begin_at_next_unit();
+    feed(&mut decoder, 5, &picture(NaluType::CraNut, &not_fed, 8, &[]));
+    decoder.flush().expect("flush");
+    drain_events(&mut decoder, &mut outputs);
+    assert_eq!(outputs, [1, 3, 5]);
+}

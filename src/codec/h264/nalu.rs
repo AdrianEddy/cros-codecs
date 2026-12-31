@@ -18,7 +18,7 @@ pub trait Header: Sized {
     fn len(&self) -> usize;
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Nalu<'a, U> {
     pub header: U,
     /// The mapping that backs this NALU. Possibly shared with the other NALUs

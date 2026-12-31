@@ -1863,6 +1863,20 @@ where
         self.codec.dpb.set_output_order(order);
     }
 
+    fn keep_parameter_set(&mut self, unit: &[u8]) -> Result<(), DecodeError> {
+        let nalu = Nalu::next(&mut Cursor::new(unit)).map_err(DecodeError::ParseFrameError)?;
+        if matches!(nalu.header.type_, NaluType::Sps | NaluType::Pps | NaluType::SubsetSps) {
+            self.process_nalu(0, nalu, &mut || None)?;
+        }
+        Ok(())
+    }
+
+    fn begin_at_next_unit(&mut self) {
+        if matches!(self.decoding_state, DecodingState::AwaitingStreamInfo | DecodingState::Reset) {
+            self.decoding_state = DecodingState::Decoding;
+        }
+    }
+
     fn next_event(&mut self) -> Option<DecoderEvent<B::Handle>> {
         let event = self.query_next_event(|decoder, sps| {
             // Apply the SPS settings to the decoder so we don't enter the AwaitingFormat state
