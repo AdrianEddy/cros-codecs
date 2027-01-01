@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use anyhow::anyhow;
@@ -42,6 +43,8 @@ use crate::video_frame::VideoFrame;
 use crate::Rect;
 use crate::Resolution;
 
+#[cfg(test)]
+mod field_marking_tests;
 #[cfg(test)]
 mod frame_num_gap_tests;
 
@@ -145,12 +148,26 @@ impl VaStreamInfo for &Rc<Sps> {
     }
 }
 
-/// Fills the internal `va_pic` picture parameter with data from `h264_pic`
+/// The other field of `pic`'s frame, if it is marked as a reference too. One that isn't any more
+/// (8.2.5.4.1, 8.2.5.4.2) must not be announced, though it lies in the same surface.
+fn marked_other_field(pic: &PictureData) -> Option<Rc<RefCell<PictureData>>> {
+    pic.other_field().filter(|other| other.borrow().is_ref())
+}
+
+/// Whether `pic`, a reference, stands for its surface in `ReferenceFrames`: by the first field that
+/// is marked.
+fn stands_for_surface(pic: &PictureData) -> bool {
+    !pic.is_second_field() || marked_other_field(pic).is_none()
+}
+
+/// Fills the internal `va_pic` picture parameter with data from `h264_pic`. A field is announced
+/// by itself, or with the other one of its frame if `merge_other_field` and both are marked.
 fn fill_va_h264_pic(
     h264_pic: &PictureData,
     surface_id: libva::VASurfaceID,
     merge_other_field: bool,
 ) -> libva::PictureH264 {
+    let other_field = merge_other_field.then(|| marked_other_field(h264_pic)).flatten();
     let mut flags = 0;
     let frame_idx = if matches!(h264_pic.reference(), Reference::LongTerm) {
         flags |= libva::VA_PICTURE_H264_LONG_TERM_REFERENCE;
@@ -176,11 +193,11 @@ fn fill_va_h264_pic(
             bottom_field_order_cnt = h264_pic.bottom_field_order_cnt;
         }
         Field::Top => {
-            match (merge_other_field, h264_pic.other_field()) {
-                (true, Some(other_field)) => {
+            match other_field {
+                Some(other_field) => {
                     bottom_field_order_cnt = other_field.borrow().bottom_field_order_cnt
                 }
-                (_, _) => {
+                None => {
                     flags |= libva::VA_PICTURE_H264_TOP_FIELD;
                     bottom_field_order_cnt = 0;
                 }
@@ -189,11 +206,9 @@ fn fill_va_h264_pic(
             top_field_order_cnt = h264_pic.top_field_order_cnt;
         }
         Field::Bottom => {
-            match (merge_other_field, h264_pic.other_field()) {
-                (true, Some(other_field)) => {
-                    top_field_order_cnt = other_field.borrow().top_field_order_cnt
-                }
-                (_, _) => {
+            match other_field {
+                Some(other_field) => top_field_order_cnt = other_field.borrow().top_field_order_cnt,
+                None => {
                     flags |= libva::VA_PICTURE_H264_BOTTOM_FIELD;
                     top_field_order_cnt = 0;
                 }
@@ -247,7 +262,7 @@ fn build_pic_param<V: VideoFrame>(
         .short_term_refs_iter()
         .filter(|handle| {
             let pic = handle.pic.borrow();
-            !pic.nonexisting && !pic.is_second_field()
+            !pic.nonexisting && stands_for_surface(&pic)
         })
         .cloned()
         .collect();
@@ -265,10 +280,7 @@ fn build_pic_param<V: VideoFrame>(
 
     let mut refs: Vec<_> = dpb
         .long_term_refs_iter()
-        .filter(|handle| {
-            let pic = handle.pic.borrow();
-            !pic.is_second_field()
-        })
+        .filter(|handle| stands_for_surface(&handle.pic.borrow()))
         .cloned()
         .collect();
 
@@ -291,7 +303,7 @@ fn build_pic_param<V: VideoFrame>(
     va_refs.extend(
         dpb.short_term_refs_iter()
             .map(|handle| handle.pic.borrow())
-            .filter(|pic| pic.nonexisting && !pic.is_second_field())
+            .filter(|pic| pic.nonexisting && stands_for_surface(pic))
             .take(free_entries)
             .map(|pic| fill_va_h264_pic(&pic, current_surface_id, true)),
     );
@@ -362,16 +374,18 @@ fn build_pic_param<V: VideoFrame>(
     Ok(BufferType::PictureParameter(PictureParameter::H264(pic_param)))
 }
 
+/// `of_frame`: the list is that of a picture coded as a frame, whose references are frames, each
+/// in the list by its first field. A field's are fields.
 fn fill_ref_pic_list<V: VideoFrame>(
     ref_list_x: &[&DpbEntry<VADecodedHandle<V>>],
+    of_frame: bool,
 ) -> [libva::PictureH264; 32] {
     let mut va_pics = vec![];
 
     for handle in ref_list_x {
         let surface_id = va_surface_id(&handle.reference);
         let ref_pic = handle.pic.borrow();
-        let merge = matches!(ref_pic.field, Field::Frame);
-        let va_pic = fill_va_h264_pic(&ref_pic, surface_id, merge);
+        let va_pic = fill_va_h264_pic(&ref_pic, surface_id, of_frame);
 
         va_pics.push(va_pic);
     }
@@ -396,8 +410,8 @@ fn build_slice_param<V: VideoFrame>(
     sps: &Sps,
     pps: &Pps,
 ) -> anyhow::Result<BufferType> {
-    let ref_list_0 = fill_ref_pic_list(ref_list_0);
-    let ref_list_1 = fill_ref_pic_list(ref_list_1);
+    let ref_list_0 = fill_ref_pic_list(ref_list_0, !hdr.field_pic_flag);
+    let ref_list_1 = fill_ref_pic_list(ref_list_1, !hdr.field_pic_flag);
     let pwt = &hdr.pred_weight_table;
 
     let mut luma_weight_l0_flag = false;

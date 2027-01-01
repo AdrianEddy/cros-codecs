@@ -26,12 +26,12 @@ use crate::codec::h264::picture::PictureData;
 use crate::codec::h264::picture::Reference;
 use crate::decoder::stateless::host_backend::HostFrame;
 
-const CURRENT_SURFACE: VASurfaceID = 7;
+pub(super) const CURRENT_SURFACE: VASurfaceID = 7;
 const GAP_FRAME: u32 = VA_PICTURE_H264_SHORT_TERM_REFERENCE | VA_PICTURE_H264_NON_EXISTING;
 
-type TestDpb = Dpb<VADecodedHandle<HostFrame>>;
+pub(super) type TestDpb = Dpb<VADecodedHandle<HostFrame>>;
 
-fn dpb(interlaced: bool) -> TestDpb {
+pub(super) fn dpb(interlaced: bool) -> TestDpb {
     let mut dpb = TestDpb::default();
     dpb.set_limits(16, 0);
     dpb.set_interlaced(interlaced);
@@ -57,7 +57,7 @@ fn gap_frame(frame_num: u32) -> PictureData {
 
 /// The entries of `ReferenceFrames` that are in use: surface, frame_idx, flags
 /// and field order counts. All others must be invalid and come after them.
-fn reference_frames(dpb: &TestDpb) -> Vec<(VASurfaceID, u32, u32, [i32; 2])> {
+pub(super) fn reference_frames(dpb: &TestDpb) -> Vec<(VASurfaceID, u32, u32, [i32; 2])> {
     let sps = SpsBuilder::new().build();
     let pps = PpsBuilder::new(sps.clone()).build();
     let current = PictureData::default();
