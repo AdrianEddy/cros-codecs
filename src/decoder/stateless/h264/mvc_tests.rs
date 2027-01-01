@@ -107,6 +107,11 @@ impl StatelessH264DecoderBackend for HostBackend {
         ref_pic_list0: &[&DpbEntry<HostHandle>],
         ref_pic_list1: &[&DpbEntry<HostHandle>],
     ) -> StatelessBackendResult<()> {
+        let named = ref_pic_list0.iter().chain(ref_pic_list1).filter_map(|entry| {
+            let time = entry.reference.as_ref()?.picture.decoded_at as usize;
+            Some((time, entry.pic.borrow().field))
+        });
+        self.slices.borrow_mut().push((picture.timestamp(), named.collect()));
         picture.name_references(
             ref_pic_list0.iter().chain(ref_pic_list1).map(|entry| entry.reference.as_ref()),
         );

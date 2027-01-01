@@ -880,7 +880,13 @@ impl<T: Clone> Dpb<T> {
         log::debug!("MMCO op 6, long_term_frame_idx: {}", long_term_frame_idx);
         log::trace!("Dpb state before MMCO=6: {:#?}", self);
 
-        for mut dpb_pic in self.pictures_mut() {
+        let own_first_field = match pic.field_rank() {
+            FieldRank::Second(first) => Some(first),
+            _ => None,
+        };
+        let others = self.entries.iter().map(|entry| &entry.pic);
+        for dpb_pic in others.filter(|pic| !own_first_field.is_some_and(|f| Rc::ptr_eq(pic, f))) {
+            let mut dpb_pic = dpb_pic.borrow_mut();
             // When a variable LongTermFrameIdx equal to long_term_frame_idx is
             // already assigned to a long-term reference frame or a long-term
             // complementary reference field pair, that frame or complementary

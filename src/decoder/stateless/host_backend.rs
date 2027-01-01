@@ -15,6 +15,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::codec::h264::picture::Field;
 use crate::decoder::stateless::h264::MissingRef;
 use crate::decoder::stateless::DecodeError;
 use crate::decoder::stateless::NewPictureError;
@@ -164,6 +165,10 @@ pub(super) struct PendingPicture {
 }
 
 impl PendingPicture {
+    pub(super) fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+
     /// Record the pictures the picture being decoded names as references.
     pub(super) fn name_references<'a>(
         &mut self,
@@ -228,6 +233,9 @@ pub(super) struct HostBackend {
     pub(super) placed: RefCell<Vec<PlacedFrame>>,
     /// Opt-in F11b mode: keeps failed pictures and reports missing references.
     keeps_failed_pictures: bool,
+    /// Of every H.264 slice, the time of its picture and the fields it named as references, each
+    /// by the time of the surface it lies in.
+    pub(super) slices: RefCell<Vec<(u64, Vec<(usize, Field)>)>>,
 }
 
 impl HostBackend {

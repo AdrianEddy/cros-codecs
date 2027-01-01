@@ -3,7 +3,11 @@
 // found in the LICENSE file.
 
 #[cfg(test)]
+mod coded_fields;
+#[cfg(test)]
 mod drc_flush_tests;
+#[cfg(test)]
+mod field_reference_tests;
 #[cfg(test)]
 mod frame_num_gap_tests;
 #[cfg(test)]
