@@ -14,6 +14,7 @@ use libva::{
     SurfaceMemoryDescriptor, VaError,
 };
 
+use crate::codec::h264::picture::Field;
 use crate::decoder::stateless::StatelessBackendError;
 use crate::decoder::stateless::StatelessBackendResult;
 use crate::decoder::stateless::StatelessCodec;
@@ -44,6 +45,10 @@ impl<V: VideoFrame> DecodedHandleTrait for VaapiDecodedHandle<V> {
 
     fn video_frame(&self) -> Arc<Self::Frame> {
         self.picture.borrow().backing_frame.clone()
+    }
+
+    fn only_field(&self) -> Option<Field> {
+        self.picture.borrow().only_field
     }
 
     /// The grain-applied display frame when this handle carries one (AV1 film
@@ -199,6 +204,11 @@ impl<V: VideoFrame> VaapiDecodedHandle<V> {
         self.picture.borrow()
     }
 
+    /// The second field of this picture, of which `field` was decoded, will not come.
+    pub(crate) fn keep_only_field(&self, field: Field) {
+        self.picture.borrow_mut().only_field = Some(field);
+    }
+
     /// Where the visible rectangle of [`display_resolution`] starts in the decoded surface
     /// (`(x, y)`, in luma samples): the stream's cropping offset, H.264's frame cropping or
     /// H.265's conformance window, as the sequence the picture was decoded under states it (its
@@ -224,6 +234,8 @@ pub(crate) struct VaapiDecodedPicture<V: VideoFrame> {
     /// The grain-applied display target when this picture applies AV1 film grain;
     /// `None` when output == reconstruct (the common case).
     display: Option<VaapiDisplayTarget<V>>,
+    /// The field it has, where its other one never came.
+    only_field: Option<Field>,
 }
 
 impl<V: VideoFrame> VaapiDecodedPicture<V> {
@@ -237,6 +249,7 @@ impl<V: VideoFrame> VaapiDecodedPicture<V> {
             state: PictureState::Pending(picture),
             visible,
             display,
+            only_field: None,
         })
     }
 

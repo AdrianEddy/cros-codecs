@@ -52,6 +52,8 @@ pub struct DpbEntry<T> {
     pub decoded_frame: Option<T>,
     /// Whether the picture is still waiting to be bumped and displayed.
     needed_for_output: bool,
+    /// Whether this is a field that the next picture can still complete to a pair.
+    awaits_second_field: bool,
     /// Set once an inferred frame (`pic.nonexisting`) shows one of the three signs of being a
     /// lost picture; from then on any slice whose reference lists hold it reports
     /// `MissingRef::Inferred { frame_num }`.
@@ -59,36 +61,32 @@ pub struct DpbEntry<T> {
 }
 
 impl<T> DpbEntry<T> {
-    /// Returns `true` is the entry is eligible to be bumped.
-    ///
-    /// An entry can be bumped if its `needed_for_output` flag is true and it is the first field of
-    /// a frame which fields are all decoded.
+    /// Whether this entry, standing for its whole frame, can be bumped: a frame, the first field of
+    /// a pair, or a field that stays without a partner.
     fn is_bumpable(&self) -> bool {
-        if !self.needed_for_output {
-            return false;
-        }
-
-        let pic = self.pic.borrow();
-        match pic.field {
-            // Progressive frames in the DPB are fully decoded.
-            Field::Frame => true,
-            // Only return the first field of fully decoded interlaced frames.
-            Field::Top | Field::Bottom => matches!(pic.field_rank(), FieldRank::First(..)),
-        }
+        self.needed_for_output && !self.awaits_second_field && !self.pic.borrow().is_second_field()
     }
 
-    /// Whether this is a field to be output whose frame has no second one so far.
-    fn awaits_second_field(&self) -> bool {
+    /// Whether this is a reference of a frame (8.2.4.2.1, 8.2.4.2.3), by its first field: a frame
+    /// or pair with both fields marked alike, never a field without a partner.
+    fn is_frame_reference(&self) -> bool {
         let pic = self.pic.borrow();
-        self.needed_for_output
-            && !matches!(pic.field, Field::Frame)
-            && matches!(pic.field_rank(), FieldRank::Single)
+        match pic.field_rank() {
+            FieldRank::Single => matches!(pic.field, Field::Frame),
+            FieldRank::First(_) => {
+                pic.other_field().is_some_and(|other| other.borrow().reference() == pic.reference())
+            }
+            FieldRank::Second(_) => false,
+        }
     }
 }
 
 pub struct Dpb<T> {
     /// List of `PictureData` and backend handles to decoded pictures.
     entries: Vec<DpbEntry<T>>,
+    /// A non-reference first field that C.4.5.2 outputs without storing it, no frame buffer being
+    /// empty. Its second field will go the same way, and the two come out as one picture.
+    passing: Option<DpbEntry<T>>,
     /// The maximum number of pictures that can be stored.
     max_num_pics: usize,
     /// Indicates an upper bound for the number of frames buffers, in the
@@ -204,10 +202,12 @@ impl<T: Clone> Dpb<T> {
         self.states_reordering = sps.states_reordering();
     }
 
-    // Returns the number of reference frames, counting the first field only if
-    // dealing with interlaced content.
+    /// The number of reference frames: of a frame in two fields, one at least is marked (8.2.5.3).
     pub fn num_ref_frames(&self) -> usize {
-        self.pictures().filter(|p| p.is_ref() && !p.is_second_field()).count()
+        let counts_by_first = |p: &PictureData| {
+            p.is_second_field() && p.other_field().is_some_and(|first| first.borrow().is_ref())
+        };
+        self.pictures().filter(|p| p.is_ref() && !counts_by_first(p)).count()
     }
 
     /// Get a reference to the dpb's interlaced mode.
@@ -246,11 +246,13 @@ impl<T: Clone> Dpb<T> {
     }
 
     /// Remove unused pictures from the DPB. A picture is not going to be used
-    /// anymore if it's a) not a reference and b) not needed for output
+    /// anymore if it's a) not a reference and b) not needed for output. The fields
+    /// of a frame leave together (C.4.5.3).
     fn remove_unused(&mut self) {
         self.entries.retain(|entry| {
             let pic = entry.pic.borrow();
-            let discard = !pic.is_ref() && !entry.needed_for_output;
+            let other_is_ref = pic.other_field().is_some_and(|other| other.borrow().is_ref());
+            let discard = !pic.is_ref() && !other_is_ref && !entry.needed_for_output;
 
             if discard {
                 log::debug!("Removing unused picture {:#?}", pic);
@@ -260,11 +262,27 @@ impl<T: Clone> Dpb<T> {
         });
     }
 
+    /// Where the reference is that a picture names by a number (8.2.4.1). A picture coded as a
+    /// frame (`of_frame`) names frames and complementary pairs, never a field without a partner.
+    fn find_reference(
+        &self,
+        of_frame: bool,
+        is_named: impl Fn(&PictureData) -> bool,
+    ) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| is_named(&e.pic.borrow()) && (!of_frame || e.is_frame_reference()))
+    }
+
     /// Find a short term reference picture with the given `pic_num` value.
-    pub(crate) fn find_short_term_with_pic_num_pos(&self, pic_num: i32) -> Option<usize> {
-        let position = self
-            .pictures()
-            .position(|p| matches!(p.reference(), Reference::ShortTerm) && p.pic_num == pic_num);
+    pub(crate) fn find_short_term_with_pic_num_pos(
+        &self,
+        pic_num: i32,
+        of_frame: bool,
+    ) -> Option<usize> {
+        let position = self.find_reference(of_frame, |p| {
+            matches!(p.reference(), Reference::ShortTerm) && p.pic_num == pic_num
+        });
 
         log::debug!("find_short_term_with_pic_num: {}, found position {:?}", pic_num, position);
 
@@ -272,8 +290,12 @@ impl<T: Clone> Dpb<T> {
     }
 
     /// Find a short term reference picture with the given `pic_num` value.
-    pub fn find_short_term_with_pic_num(&self, pic_num: i32) -> Option<&DpbEntry<T>> {
-        let position = self.find_short_term_with_pic_num_pos(pic_num)?;
+    pub fn find_short_term_with_pic_num(
+        &self,
+        pic_num: i32,
+        of_frame: bool,
+    ) -> Option<&DpbEntry<T>> {
+        let position = self.find_short_term_with_pic_num_pos(pic_num, of_frame)?;
         Some(&self.entries[position])
     }
 
@@ -282,8 +304,9 @@ impl<T: Clone> Dpb<T> {
     pub(crate) fn find_long_term_with_long_term_pic_num_pos(
         &self,
         long_term_pic_num: u32,
+        of_frame: bool,
     ) -> Option<usize> {
-        let position = self.pictures().position(|p| {
+        let position = self.find_reference(of_frame, |p| {
             matches!(p.reference(), Reference::LongTerm) && p.long_term_pic_num == long_term_pic_num
         });
 
@@ -301,8 +324,10 @@ impl<T: Clone> Dpb<T> {
     pub fn find_long_term_with_long_term_pic_num(
         &self,
         long_term_pic_num: u32,
+        of_frame: bool,
     ) -> Option<&DpbEntry<T>> {
-        let position = self.find_long_term_with_long_term_pic_num_pos(long_term_pic_num)?;
+        let position =
+            self.find_long_term_with_long_term_pic_num_pos(long_term_pic_num, of_frame)?;
         Some(&self.entries[position])
     }
 
@@ -312,17 +337,18 @@ impl<T: Clone> Dpb<T> {
         picture: RcPictureData,
         handle: Option<T>,
     ) -> Result<(), StorePictureError> {
-        let max_pics = if self.interlaced { self.max_num_pics * 2 } else { self.max_num_pics };
+        let pic = picture.borrow();
 
-        if self.entries.len() >= max_pics {
+        // A second field goes into the frame buffer of its first one.
+        if !pic.is_second_field() && !self.has_empty_frame_buffer() {
             return Err(StorePictureError::DpbIsFull);
         }
-
-        let pic = picture.borrow();
 
         // C.4.2. Decoding of gaps in frame_num and storage of "non-existing"
         // pictures
         let needed_for_output = !pic.nonexisting;
+        let awaits_second_field =
+            !matches!(pic.field, Field::Frame) && matches!(pic.field_rank(), FieldRank::Single);
 
         debug!(
             "Stored picture POC {:?}, field {:?}, the DPB length is {:?}",
@@ -330,6 +356,11 @@ impl<T: Clone> Dpb<T> {
             pic.field,
             self.entries.len()
         );
+        if let FieldRank::Second(first) = pic.field_rank() {
+            for entry in self.entries.iter_mut().filter(|entry| Rc::ptr_eq(&entry.pic, first)) {
+                entry.awaits_second_field = false;
+            }
+        }
         drop(pic);
 
         self.entries.push(DpbEntry {
@@ -337,27 +368,64 @@ impl<T: Clone> Dpb<T> {
             reference: handle.clone(),
             decoded_frame: handle,
             needed_for_output,
+            awaits_second_field,
             lost: false,
         });
 
         Ok(())
     }
 
+    /// C.4.5.1 and C.4.5.2: store the decoded `pic`, or output it into `out`, after the frames
+    /// that have to go before it. `handle` is `None` for a frame that a gap in frame_num left out.
+    pub fn store_or_output(
+        &mut self,
+        pic: PictureData,
+        handle: Option<T>,
+        out: &mut impl Extend<T>,
+    ) -> Result<(), StorePictureError> {
+        if pic.is_second_field() {
+            // C.4.4: what its marking released leaves the DPB.
+            self.remove_unused();
+            if self.passing.is_some() {
+                // The frame is whole, and goes out by its first field.
+                self.close_field(out);
+                return Ok(());
+            }
+            return self.store_picture(pic.into_rc(), handle);
+        }
+
+        self.bump_as_needed(&pic, out);
+        if !pic.nonexisting && !pic.is_ref() && !self.has_empty_frame_buffer() {
+            // It precedes all that wait.
+            if matches!(pic.field, Field::Frame) {
+                self.rule.output(pic.pic_order_cnt);
+                out.extend(handle);
+            } else {
+                self.passing = Some(DpbEntry {
+                    pic: pic.into_rc(),
+                    reference: handle.clone(),
+                    decoded_frame: handle,
+                    needed_for_output: true,
+                    awaits_second_field: true,
+                    lost: false,
+                });
+            }
+            return Ok(());
+        }
+        if self.interlaced && matches!(pic.field, Field::Frame) {
+            // Two complementary fields make reference marking easier. This is inspired by the
+            // GStreamer implementation.
+            let (first_field, second_field) = PictureData::split_frame(pic);
+            self.store_picture(first_field, handle.clone())?;
+            self.store_picture(second_field, handle)
+        } else {
+            self.store_picture(pic.into_rc(), handle)
+        }
+    }
+
     /// Whether the DPB has an empty slot for a new picture.
     pub fn has_empty_frame_buffer(&self) -> bool {
-        let count = if !self.interlaced {
-            self.entries.len()
-        } else {
-            self.pictures()
-                .filter(|pic| {
-                    matches!(pic.field_rank(), FieldRank::First(..))
-                        || (matches!(pic.field_rank(), FieldRank::Single)
-                            && pic.field == Field::Frame)
-                })
-                .count()
-        };
-
-        count < self.max_num_pics
+        self.pictures().filter(|pic| !pic.is_second_field()).count() < self.max_num_pics
     }
 
     /// Whether the DPB needs bumping, as described by clauses 1, 4, 5, 6 of
@@ -376,6 +444,8 @@ impl<T: Clone> Dpb<T> {
         //    non-reference field pair and there are pictures in the DPB that
         //    are marked as "needed for output" that precede the current
         //    non-reference picture in output order.
+        //
+        // A second field needs no buffer of its own and doesn't come here.
         //
         // Clauses 2 and 3 are handled by H264Codec::handle_picture and
         // H264Codec::finish_picture, respectively.
@@ -397,8 +467,7 @@ impl<T: Clone> Dpb<T> {
             None => return false,
         };
 
-        !to_insert.is_second_field_of_complementary_ref_pair()
-            && to_insert.pic_order_cnt > lowest_poc
+        to_insert.pic_order_cnt >= lowest_poc
     }
 
     /// How many whole frames wait for their output.
@@ -448,6 +517,7 @@ impl<T: Clone> Dpb<T> {
     pub fn drain(&mut self, out: &mut impl Extend<T>) {
         debug!("Draining the DPB.");
 
+        self.close_field(out);
         while self.bump(out) {}
         self.clear();
     }
@@ -458,6 +528,7 @@ impl<T: Clone> Dpb<T> {
 
         // The limits are the sequence's, not the pictures'.
         self.entries.clear();
+        self.passing = None;
         self.rule.begin_sequence();
     }
 
@@ -515,15 +586,27 @@ impl<T: Clone> Dpb<T> {
     }
 
     /// Make room for `current_pic`, outputting frames into `out` where C.4.5.3 has it so.
-    pub fn bump_as_needed(&mut self, current_pic: &PictureData, out: &mut impl Extend<T>) {
+    fn bump_as_needed(&mut self, current_pic: &PictureData, out: &mut impl Extend<T>) {
         // C.4.4: what the current picture's marking released leaves the DPB before it is measured.
         self.remove_unused();
         while self.needs_bumping(current_pic) && self.bump(out) {}
     }
 
-    /// The field whose second one can still follow: only the picture stored last.
-    fn open_field(&self) -> Option<&DpbEntry<T>> {
-        self.entries.last().filter(|entry| entry.awaits_second_field())
+    /// The field that the next picture can complete to a pair: only the one decoded last.
+    pub fn open_field(&self) -> Option<&DpbEntry<T>> {
+        self.passing.as_ref().or(self.entries.last()).filter(|entry| entry.awaits_second_field)
+    }
+
+    /// The [open field](Self::open_field), if there is one, gets no partner. It is a picture by
+    /// itself, and comes out into `out` once its turn has come.
+    pub fn close_field(&mut self, out: &mut impl Extend<T>) {
+        if let Some(field) = self.passing.take() {
+            self.rule.output(field.pic.borrow().pic_order_cnt);
+            out.extend(field.decoded_frame);
+        } else if let Some(field) = self.entries.last_mut().filter(|e| e.awaits_second_field) {
+            field.awaits_second_field = false;
+            self.output_ready(out);
+        }
     }
 
     /// Output into `out` the frames whose turn has come, by what the client knows of the order or
@@ -595,10 +678,14 @@ impl<T: Clone> Dpb<T> {
         log::debug!("MMCO op 1 for pic_num_x {}", pic_num_x);
         log::trace!("Dpb state before MMCO=1: {:#?}", self);
 
-        let to_mark =
-            self.find_short_term_with_pic_num(pic_num_x).ok_or(MmcoError::NoShortTermPic)?;
+        let of_frame = matches!(pic.field, Field::Frame);
+        // A frame names frames and pairs. Where a field of the pair was lost, what is left goes.
+        let to_mark = self
+            .find_short_term_with_pic_num(pic_num_x, of_frame)
+            .or_else(|| self.find_short_term_with_pic_num(pic_num_x, false))
+            .ok_or(MmcoError::NoShortTermPic)?;
 
-        to_mark.pic.borrow_mut().set_reference(Reference::None, matches!(pic.field, Field::Frame));
+        to_mark.pic.borrow_mut().set_reference(Reference::None, of_frame);
 
         Ok(())
     }
@@ -612,11 +699,15 @@ impl<T: Clone> Dpb<T> {
 
         log::trace!("Dpb state before MMCO=2: {:#?}", self);
 
+        let of_frame = matches!(pic.field, Field::Frame);
+        let long_term_pic_num = marking.long_term_pic_num;
+        // As for operation 1.
         let to_mark = self
-            .find_long_term_with_long_term_pic_num(marking.long_term_pic_num)
+            .find_long_term_with_long_term_pic_num(long_term_pic_num, of_frame)
+            .or_else(|| self.find_long_term_with_long_term_pic_num(long_term_pic_num, false))
             .ok_or(MmcoError::NoLongTermPic)?;
 
-        to_mark.pic.borrow_mut().set_reference(Reference::None, matches!(pic.field, Field::Frame));
+        to_mark.pic.borrow_mut().set_reference(Reference::None, of_frame);
 
         Ok(())
     }
@@ -633,7 +724,8 @@ impl<T: Clone> Dpb<T> {
         log::debug!("MMCO op 3 (allow_missing={allow_missing}) for pic_num_x {}", pic_num_x);
         log::trace!("Dpb state before MMCO=3: {:#?}", self);
 
-        let to_mark_as_long_pos = match self.find_short_term_with_pic_num_pos(pic_num_x) {
+        let is_frame = matches!(pic.field, Field::Frame);
+        let to_mark_as_long_pos = match self.find_short_term_with_pic_num_pos(pic_num_x, is_frame) {
             Some(pos) => {
                 if !allow_missing {
                     let target = self.entries[pos].pic.borrow();
@@ -718,7 +810,6 @@ impl<T: Clone> Dpb<T> {
             self.mark_lost(to_mark_as_long_pos);
         }
 
-        let is_frame = matches!(pic.field, Field::Frame);
         let to_mark_as_long = &self.entries[to_mark_as_long_pos].pic;
         to_mark_as_long.borrow_mut().set_reference(Reference::LongTerm, is_frame);
         to_mark_as_long.borrow_mut().long_term_frame_idx = long_term_frame_idx;
@@ -766,7 +857,7 @@ impl<T: Clone> Dpb<T> {
     pub(crate) fn find_nearest_poc_live_pos(&self, cur_pic: &PictureData) -> Option<usize> {
         let cur_poc = i64::from(cur_pic.pic_order_cnt);
         let prefer_frame = matches!(cur_pic.field, Field::Frame);
-        let best = |filter_second: bool| {
+        let best = |of_frame: bool| {
             self.entries
                 .iter()
                 .enumerate()
@@ -775,7 +866,7 @@ impl<T: Clone> Dpb<T> {
                         return false;
                     }
                     let pic = entry.pic.borrow();
-                    pic.is_ref() && (!filter_second || !pic.is_second_field())
+                    pic.is_ref() && (!of_frame || entry.is_frame_reference())
                 })
                 .min_by_key(|(_, entry)| i64::from(entry.pic.borrow().pic_order_cnt).abs_diff(cur_poc))
                 .map(|(i, _)| i)
@@ -1077,14 +1168,13 @@ impl<T: Clone> Dpb<T> {
     /// and SP slices in frames
     fn build_ref_pic_list_p(&self) -> DpbPicRefList<'_, T> {
         let mut ref_pic_list_p0: Vec<_> =
-            self.short_term_refs_iter().filter(|h| !h.pic.borrow().is_second_field()).collect();
+            self.short_term_refs_iter().filter(|h| h.is_frame_reference()).collect();
 
         Self::sort_pic_num_descending(&mut ref_pic_list_p0);
 
         let num_short_term_refs = ref_pic_list_p0.len();
 
-        ref_pic_list_p0
-            .extend(self.long_term_refs_iter().filter(|h| !h.pic.borrow().is_second_field()));
+        ref_pic_list_p0.extend(self.long_term_refs_iter().filter(|h| h.is_frame_reference()));
         Self::sort_long_term_pic_num_ascending(&mut ref_pic_list_p0[num_short_term_refs..]);
 
         #[cfg(debug_assertions)]
@@ -1137,7 +1227,7 @@ impl<T: Clone> Dpb<T> {
         cur_pic: &PictureData,
     ) -> (DpbPicRefList<'_, T>, DpbPicRefList<'_, T>) {
         let mut short_term_refs: Vec<_> =
-            self.short_term_refs_iter().filter(|h| !h.pic.borrow().is_second_field()).collect();
+            self.short_term_refs_iter().filter(|h| h.is_frame_reference()).collect();
 
         // When pic_order_cnt_type is equal to 0, reference pictures that are
         // marked as "non-existing" as specified in clause 8.2.5.2 are not
@@ -1167,10 +1257,8 @@ impl<T: Clone> Dpb<T> {
         Self::sort_poc_ascending(&mut remaining);
         ref_pic_list_b0.append(&mut remaining);
 
-        let mut long_term_refs: Vec<_> = self
-            .long_term_refs_iter()
-            .filter(|h| !h.pic.borrow().is_second_field())
-            .collect();
+        let mut long_term_refs: Vec<_> =
+            self.long_term_refs_iter().filter(|h| h.is_frame_reference()).collect();
         Self::sort_long_term_pic_num_ascending(&mut long_term_refs);
 
         ref_pic_list_b0.extend(long_term_refs.clone());
@@ -1410,6 +1498,7 @@ impl<T> Default for Dpb<T> {
         // be derived.
         Self {
             entries: Default::default(),
+            passing: None,
             max_num_pics: Default::default(),
             max_num_reorder_frames: Default::default(),
             interlaced: Default::default(),

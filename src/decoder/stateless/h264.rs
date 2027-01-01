@@ -7,6 +7,8 @@ mod coded_fields;
 #[cfg(test)]
 mod drc_flush_tests;
 #[cfg(test)]
+mod field_output_tests;
+#[cfg(test)]
 mod field_reference_tests;
 #[cfg(test)]
 mod frame_num_gap_tests;
@@ -14,6 +16,8 @@ mod frame_num_gap_tests;
 mod leading_picture_tests;
 #[cfg(test)]
 pub(super) mod list_command_tests;
+#[cfg(test)]
+mod lost_field_tests;
 #[cfg(test)]
 mod mvc_tests;
 #[cfg(test)]
@@ -34,6 +38,7 @@ mod v4l2;
 mod vaapi;
 
 use std::collections::btree_map::Entry;
+use std::collections::VecDeque;
 use std::io::Cursor;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::AsFd;
@@ -62,7 +67,6 @@ use crate::codec::h264::parser::SliceHeader;
 use crate::codec::h264::parser::SliceType;
 use crate::codec::h264::parser::Sps;
 use crate::codec::h264::picture::Field;
-use crate::codec::h264::picture::FieldRank;
 use crate::codec::h264::picture::IsIdr;
 use crate::codec::h264::picture::PictureData;
 use crate::codec::h264::picture::RcPictureData;
@@ -149,6 +153,11 @@ pub trait StatelessH264DecoderBackend:
         dpb: &Dpb<Self::Handle>,
         hdr: &SliceHeader,
     ) -> StatelessBackendResult<()>;
+
+    /// The second field of the picture of `first_field` will not come: the picture has only
+    /// `field`, and the other lines of its frame hold what was there before. Called before the
+    /// picture comes out. A backend states it in [`DecodedHandle::only_field`].
+    fn field_stays_alone(&mut self, _first_field: &Self::Handle, _field: Field) {}
 
     /// Called to dispatch a decode operation to the backend.
     #[allow(clippy::too_many_arguments)]
@@ -331,6 +340,42 @@ struct CurrentPicState<P> {
     ref_pic_lists: ReferencePicLists,
     /// The current macroblock we are processing
     current_macroblock: CurrentMacroblockTracking,
+    /// The picture after this one was lost, so this one is no first field to what comes then.
+    before_lost_picture: bool,
+    /// The client knows that the references of this picture are in doubt
+    /// ([`H264DecoderState::lone_reference`]).
+    told_of_doubt: bool,
+}
+
+/// A reference field whose second field never came.
+struct LoneReference {
+    field: Field,
+    /// `FrameNumWrap` (8-27) for the picture in hand, or what it would be for a frame that the DPB
+    /// still held: it goes on where frame_num starts over a second time.
+    frame_num_wrap: i32,
+    /// frame_num of the picture that `frame_num_wrap` is for.
+    seen_from: u32,
+}
+
+impl LoneReference {
+    /// A picture of `frame_num` starts.
+    fn see_from(&mut self, frame_num: u32, max_frame_num: u32) {
+        // Far enough to be no number of a reference, and twice it still fits.
+        const FARTHEST: i32 = -(1 << 29);
+        if frame_num < self.seen_from {
+            self.frame_num_wrap = (self.frame_num_wrap - max_frame_num as i32).max(FARTHEST);
+        }
+        self.seen_from = frame_num;
+    }
+
+    /// The missing field by the number that a picture of `field` has for it (8.2.4.1).
+    fn missing(&self, field: Field) -> MissingRef {
+        let pic_num = match field {
+            Field::Frame => self.frame_num_wrap,
+            field => 2 * self.frame_num_wrap + i32::from(field != self.field),
+        };
+        MissingRef::ShortTerm { pic_num }
+    }
 }
 
 /// State of the H.264 decoder.
@@ -371,9 +416,16 @@ pub struct H264DecoderState<H: DecodedHandle, P> {
     reference_failed: bool,
     /// The slices up to the next one that starts a picture are of a picture that is not decoded.
     skip_slices: bool,
-    /// The fault that ended the picture before the one a slice starts, until that slice has been
-    /// taken ([`StatelessDecoder::process_nalu`]).
-    finish_fault: Option<DecodeError>,
+    /// The last reference field that stayed alone. The standard allows one (3.113), and nothing in
+    /// the stream tells it from one whose second field was lost, which is far more likely. The lost
+    /// one can have changed the marking of any picture, and each picture after it can hand that on.
+    /// So every picture with reference lists is in doubt, up to an IDR picture or operation 5, and
+    /// the client is told so. It is decoded all the same: a stream can have such fields by intent.
+    lone_reference: Option<LoneReference>,
+    /// The faults that the client wasn't told of yet, the oldest first. A call reports one, so that
+    /// each keeps its kind, and the next call reports the next one
+    /// ([`StatelessDecoder::report_fault`]).
+    faults_to_report: VecDeque<DecodeError>,
 }
 
 impl<H, P> Default for H264DecoderState<H, P>
@@ -393,7 +445,8 @@ where
             entry_pic_order_cnt: None,
             reference_failed: false,
             skip_slices: false,
-            finish_fault: None,
+            lone_reference: None,
+            faults_to_report: VecDeque::new(),
         }
     }
 }
@@ -407,6 +460,20 @@ where
 /// This makes it possible to call [`Decode`](StatelessDecoder::decode) repeatedly on some unsplit
 /// Annex B stream and shrinking it by the number of bytes processed after each call, until the
 /// stream ends up being empty.
+///
+/// # Faults
+///
+/// A call returns one error. If there is another one, the next call returns it, be it
+/// [`decode`](StatelessVideoDecoder::decode),
+/// [`finish_access_unit`](StatelessVideoDecoder::finish_access_unit) or
+/// [`flush`](StatelessVideoDecoder::flush).
+///
+/// A flush and a change of the format end the stream, whatever fails on the way: all that was decoded
+/// comes out, and the decoder is reset. A flush returns the first fault that was left then. At a
+/// change of the format it is the unit that changed it whose call returns the fault, once that unit
+/// is taken; if that is a slice, only a picture that failed is a fault, and not that references are in
+/// doubt, as the slice needs none of them.
+/// Later calls return faults of the new stream only.
 pub struct H264;
 
 impl StatelessCodec for H264 {
@@ -415,12 +482,8 @@ impl StatelessCodec for H264 {
 }
 
 #[derive(Debug, Error)]
-enum FindFirstFieldError {
-    #[error("expected complementary field {0:?}, got {1:?}")]
-    ExpectedComplementaryField(Field, Field),
-    #[error("the previous field's frame_num value {0} differs from the current one's {1}")]
-    FrameNumDiffers(u32, u32),
-}
+#[error("expected the {0:?} field of frame_num {1}, got another picture of it")]
+struct MissingSecondField(Field, u32);
 
 /// A field order count, which 8.2.1 bounds to 32 bits. The sums on the way to it have no such
 /// bound: they are taken in a wider type.
@@ -612,55 +675,36 @@ where
         Ok(())
     }
 
-    /// Find the first field for the picture started by `slice`, if any.
+    /// The first field of the pair that the picture of `slice` completes, if it does (3.36, 3.37):
+    /// both are reference fields or neither is, and the second is no IDR picture and has no
+    /// operation 5. A non-reference field after a reference field of its frame_num, which 7.4.3
+    /// doesn't allow, is taken for its second one.
     fn find_first_field(
         &self,
-        hdr: &SliceHeader,
-    ) -> Result<Option<(RcPictureData, H)>, FindFirstFieldError> {
-        let mut prev_field = None;
-
-        if self.dpb.interlaced() {
-            if let Some(last_dpb_entry) = self.dpb.entries().last() {
-                // Use the last entry in the DPB
-                let last_pic = last_dpb_entry.pic.borrow();
-
-                // If the picture is interlaced but doesn't have its other field set yet,
-                // then it must be the first field.
-                if !matches!(last_pic.field, Field::Frame)
-                    && matches!(last_pic.field_rank(), FieldRank::Single)
-                {
-                    if let Some(handle) = &last_dpb_entry.reference {
-                        // Still waiting for the second field
-                        prev_field = Some((last_dpb_entry.pic.clone(), handle.clone()));
-                    }
-                }
-            }
+        slice: &Slice,
+    ) -> Result<Option<(RcPictureData, H)>, MissingSecondField> {
+        let Some(entry) = self.dpb.open_field() else { return Ok(None) };
+        let (hdr, nalu_hdr) = (&slice.header, &slice.nalu.header);
+        let first = entry.pic.borrow();
+        if nalu_hdr.idr_pic_flag || first.frame_num != u32::from(hdr.frame_num) {
+            return Ok(None);
         }
-
-        let prev_field = match prev_field {
-            None => return Ok(None),
-            Some(prev_field) => prev_field,
-        };
-
-        let prev_field_pic = prev_field.0.borrow();
-
-        if prev_field_pic.frame_num != u32::from(hdr.frame_num) {
-            return Err(FindFirstFieldError::FrameNumDiffers(
-                prev_field_pic.frame_num,
-                hdr.frame_num as u32,
-            ));
+        let first_is_ref = first.nal_ref_idc != 0;
+        if !hdr.field_pic_flag || hdr.field() == first.field {
+            // 7.4.3: a picture after a reference field has its frame_num only as its second field.
+            return if first_is_ref {
+                Err(MissingSecondField(first.field.opposite(), first.frame_num))
+            } else {
+                Ok(None)
+            };
         }
-
-        let cur_field = if hdr.bottom_field_flag { Field::Bottom } else { Field::Top };
-
-        if !hdr.field_pic_flag || cur_field == prev_field_pic.field {
-            let field = prev_field_pic.field;
-
-            return Err(FindFirstFieldError::ExpectedComplementaryField(field.opposite(), field));
+        let marking = &hdr.dec_ref_pic_marking;
+        let resets = nalu_hdr.ref_idc != 0
+            && marking.inner.iter().any(|m| m.memory_management_control_operation == 5);
+        if resets || (!first_is_ref && nalu_hdr.ref_idc != 0) {
+            return Ok(None);
         }
-
-        drop(prev_field_pic);
-        Ok(Some(prev_field))
+        Ok(entry.reference.clone().map(|handle| (entry.pic.clone(), handle)))
     }
 
     // 8.2.4.3.1 Modification process of reference picture lists for short-term
@@ -716,7 +760,7 @@ where
         };
 
         let max_len = usize::from(num_ref_idx_lx_active_minus1) + 1;
-        let found = dpb.find_short_term_with_pic_num_pos(pic_num_lx);
+        let found = dpb.find_short_term_with_pic_num_pos(pic_num_lx, cur_pic.field == Field::Frame);
 
         let entry_pos = match found {
             Some(pos) if !dpb.entries()[pos].pic.borrow().nonexisting => Some(pos),
@@ -791,7 +835,10 @@ where
     ) -> anyhow::Result<()> {
         let long_term_pic_num = rplm.long_term_pic_num;
         let max_len = usize::from(num_ref_idx_lx_active_minus1) + 1;
-        let found = dpb.find_long_term_with_long_term_pic_num_pos(long_term_pic_num);
+        let found = dpb.find_long_term_with_long_term_pic_num_pos(
+            long_term_pic_num,
+            cur_pic.field == Field::Frame,
+        );
 
         let entry_pos = match found {
             Some(pos) if !dpb.entries()[pos].pic.borrow().nonexisting => Some(pos),
@@ -981,6 +1028,17 @@ where
         Ok((ref_pic_list0, ref_pic_list1, missing))
     }
 
+    /// The client hears of `fault` in its turn. Losses that wait together are one: they ask the same of
+    /// the client, and the flush that follows a report of one has nothing left to report.
+    fn note_fault(&mut self, fault: DecodeError) {
+        match (self.faults_to_report.back_mut(), fault) {
+            (Some(DecodeError::LostReferences(waiting)), DecodeError::LostReferences(why)) => {
+                *waiting = anyhow!("{waiting:#}; {why:#}");
+            }
+            (_, fault) => self.faults_to_report.push_back(fault),
+        }
+    }
+
     /// 8.2.5.4: apply the picture's memory management control operations.
     ///
     /// An operation on a picture the DPB does not hold is skipped with a
@@ -1075,13 +1133,6 @@ where
         self.entry_pic_order_cnt.is_some_and(|entry| pic.pic_order_cnt < entry)
     }
 
-    /// The picture of a slice of `nal_ref_idc` is not decoded, a slice of it having been refused
-    /// or failed: the rest of its slices are skipped, and what refers to it is lost.
-    fn lose_picture(&mut self, nal_ref_idc: u8) {
-        self.skip_slices = true;
-        self.reference_failed |= nal_ref_idc != 0;
-    }
-
     // Apply the parameters of `sps` to the decoding state.
     fn apply_sps(&mut self, sps: &Sps) {
         self.negotiation_info = NegotiationInfo::from(sps);
@@ -1105,7 +1156,14 @@ where
     fn renegotiate_if_needed(&mut self, sps: &Rc<Sps>) -> Result<(), DecodeError> {
         if Self::negotiation_possible(sps, &self.codec.negotiation_info) {
             // Make sure all the frames we decoded so far are in the ready queue.
-            self.drain()?;
+            // What the client wasn't told of a loss is over: no picture from here on refers to one
+            // from before. But the format is that of the last SPS, and a reference that failed since
+            // then can be the IDR picture that was to begin it.
+            let reference_failed = self.codec.reference_failed;
+            let mut faults = self.end_stream().into_iter();
+            self.codec.reference_failed = reference_failed;
+            let fault = faults.find(|fault| !matches!(fault, DecodeError::LostReferences(_)));
+            self.codec.faults_to_report.extend(fault);
             self.backend.new_sequence(sps)?;
             self.await_format_change(sps.clone());
         }
@@ -1120,33 +1178,89 @@ where
         self.coded_resolution = Resolution::from((sps.width(), sps.height()));
     }
 
-    /// All that was decoded comes out, also where the picture in progress fails.
-    fn drain(&mut self) -> Result<(), DecodeError> {
+    /// All that was decoded comes out. A picture that fails on the way is one more fault to report.
+    fn drain(&mut self) {
         // Finish the current picture if there is one pending.
-        let current_pic = self.codec.current_pic.take();
-        let finished = current_pic.map_or(Ok(()), |cur_pic| self.finish_picture(cur_pic));
+        if let Some(cur_pic) = self.codec.current_pic.take() {
+            if let Err(e) = self.finish_picture(cur_pic) {
+                self.codec.note_fault(e);
+            }
+        }
 
+        self.close_field();
         self.codec.dpb.drain(&mut self.ready_queue);
-
-        finished
     }
 
-    /// Adds picture to the ready queue if it could not be added to the DPB.
-    fn add_to_ready_queue(&mut self, pic: PictureData, handle: B::Handle) {
-        if matches!(pic.field, Field::Frame) || pic.is_second_field() {
-            self.codec.dpb.rule.output(pic.pic_order_cnt);
-            self.ready_queue.push(handle);
+    /// Nothing that comes refers to what was decoded: all of that comes out, and only the parameter
+    /// sets stay. The faults that the client wasn't told of are returned.
+    fn end_stream(&mut self) -> VecDeque<DecodeError> {
+        self.drain();
+        self.codec.reference_failed = false;
+        self.codec.skip_slices = false;
+        self.codec.lone_reference = None;
+        self.codec.prev_ref_pic_info.restart_order_count();
+        self.codec.prev_pic_info.restart_order_count();
+        self.codec.entry_pic_order_cnt = None;
+        self.codec.dpb.rule.restart();
+
+        std::mem::take(&mut self.codec.faults_to_report)
+    }
+
+    /// The picture of a slice of `nal_ref_idc` is not decoded, a slice of it having been refused
+    /// or failed: the rest of its slices are skipped, and what refers to it is lost. A non-reference
+    /// field before it stays without a partner. That of a reference field is known by its frame_num
+    /// (7.4.3), whatever came between.
+    fn lose_picture(&mut self, nal_ref_idc: u8) {
+        self.codec.skip_slices = true;
+        self.codec.reference_failed |= nal_ref_idc != 0;
+        match &mut self.codec.current_pic {
+            Some(current) => current.before_lost_picture = true,
+            None => self.lose_sight_of_field(),
         }
     }
 
+    fn report_fault(&mut self) -> Result<(), DecodeError> {
+        self.codec.faults_to_report.pop_front().map_or(Ok(()), Err)
+    }
+
+    /// A picture was lost after the field that waits for its second one, if there is one.
+    fn lose_sight_of_field(&mut self) {
+        let open = self.codec.dpb.open_field();
+        if open.is_some_and(|entry| entry.pic.borrow().nal_ref_idc == 0) {
+            self.close_field();
+        }
+    }
+
+    /// The field that waits for its second one, if there is one, stays alone.
+    fn close_field(&mut self) {
+        if let Some(entry) = self.codec.dpb.open_field() {
+            if let Some(handle) = &entry.reference {
+                self.backend.field_stays_alone(handle, entry.pic.borrow().field);
+            }
+            let pic = entry.pic.borrow();
+            if pic.is_ref() {
+                self.codec.lone_reference = Some(LoneReference {
+                    field: pic.field,
+                    frame_num_wrap: pic.frame_num as i32,
+                    seen_from: pic.frame_num,
+                });
+            }
+        }
+        self.codec.dpb.close_field(&mut self.ready_queue);
+    }
+
+    /// Submit the picture, mark it and store it. What refers to one that fails on the way is lost.
     fn finish_picture(&mut self, pic: CurrentPicState<B::Picture>) -> Result<(), DecodeError> {
+        let is_reference = pic.pic.nal_ref_idc != 0;
+        self.submit_and_store(pic).inspect_err(|_| self.codec.reference_failed |= is_reference)
+    }
+
+    fn submit_and_store(&mut self, pic: CurrentPicState<B::Picture>) -> Result<(), DecodeError> {
         debug!("Finishing picture POC {:?}", pic.pic.pic_order_cnt);
 
         // Submit the picture to the backend.
-        let CurrentPicState { mut pic, pps, backend_pic, .. } = pic;
-        let handle = self.submit_picture(backend_pic).inspect_err(|_| {
-            self.codec.reference_failed |= pic.nal_ref_idc != 0;
-        })?;
+        let CurrentPicState { mut pic, pps, backend_pic, before_lost_picture, .. } = pic;
+        let handle = self.submit_picture(backend_pic).inspect_err(|_| self.close_field())?;
 
         if matches!(pic.reference(), Reference::ShortTerm | Reference::LongTerm) {
             let keeps_failed = self.backend.keeps_failed_pictures();
@@ -1159,63 +1273,36 @@ where
         if pic.has_mmco_5 {
             // The order counts start over, and nothing after this picture refers to one before it.
             self.codec.entry_pic_order_cnt = None;
+            self.codec.lone_reference = None;
 
             // C.4.5.3 "Bumping process"
             // The bumping process is invoked in the following cases:
             // Clause 3:
             // The current picture has memory_management_control_operation equal
             // to 5, as specified in clause C.4.4.
-            self.drain()?;
+            self.drain();
         }
 
-        // Bump the DPB as per C.4.5.3 to cover clauses 1, 4, 5 and 6.
         self.codec.dpb.note_decoded(&pic);
-        self.codec.dpb.bump_as_needed(&pic, &mut self.ready_queue);
-
-        // C.4.5.1, C.4.5.2
-        // If the current decoded picture is the second field of a complementary
-        // reference field pair, add to DPB.
-        // C.4.5.1
-        // For a reference decoded picture, the "bumping" process is invoked
-        // repeatedly until there is an empty frame buffer, by which point it is
-        // added to the DPB. Notice that Dpb::needs_bumping already accounts for
-        // this.
-        // C.4.5.2
-        // For a non-reference decoded picture, if there is empty frame buffer
-        // after bumping the smaller POC, add to DPB. Otherwise, add it to the
-        // ready queue.
-        if pic.is_second_field_of_complementary_ref_pair()
-            || pic.is_ref()
-            || self.codec.dpb.has_empty_frame_buffer()
-        {
-            if self.codec.dpb.interlaced() && matches!(pic.field, Field::Frame) {
-                // Split the Frame into two complementary fields so reference
-                // marking is easier. This is inspired by the GStreamer implementation.
-                let (first_field, second_field) = PictureData::split_frame(pic);
-
-                self.store_picture(first_field, Some(handle.clone()))?;
-                self.store_picture(second_field, Some(handle))?;
-            } else {
-                self.store_picture(pic.into_rc(), Some(handle))?;
-            }
-        } else {
-            self.add_to_ready_queue(pic, handle);
+        self.store_or_output(pic, Some(handle))?;
+        if before_lost_picture {
+            self.lose_sight_of_field();
         }
         self.codec.dpb.output_ready(&mut self.ready_queue);
 
         Ok(())
     }
 
-    /// Store `picture` in the DPB. A DPB with no room holds pictures the stream removed from its
+    /// [`Dpb::store_or_output`]. A DPB with no room holds pictures the stream removed from its
     /// own, in the marking commands of a picture that was lost.
-    fn store_picture(
+    fn store_or_output(
         &mut self,
-        picture: RcPictureData,
+        pic: PictureData,
         handle: Option<B::Handle>,
     ) -> Result<(), DecodeError> {
         self.codec
             .dpb
-            .store_picture(picture, handle)
+            .store_or_output(pic, handle, &mut self.ready_queue)
             .map_err(|e| DecodeError::LostReferences(e.into()))
     }
 
@@ -1251,16 +1338,7 @@ where
 
             self.codec.dpb.sliding_window_marking(&mut pic, sps);
 
-            self.codec.dpb.bump_as_needed(&pic, &mut self.ready_queue);
-
-            if self.codec.dpb.interlaced() {
-                let (first_field, second_field) = PictureData::split_frame(pic);
-
-                self.store_picture(first_field, None)?;
-                self.store_picture(second_field, None)?;
-            } else {
-                self.store_picture(pic.into_rc(), None)?;
-            }
+            self.store_or_output(pic, None)?;
 
             // 7.4.3: PrevRefFrameNum of the pictures after this one, up to a reference picture.
             self.codec.prev_ref_pic_info.frame_num = unused_short_term_frame_num;
@@ -1285,6 +1363,7 @@ where
 
         if matches!(pic.is_idr, IsIdr::Yes { .. }) {
             self.codec.entry_pic_order_cnt = None;
+            self.codec.lone_reference = None;
             // C.4.5.3 "Bumping process"
             // The bumping process is invoked in the following cases:
             // Clause 2:
@@ -1292,7 +1371,7 @@ where
             // no_output_of_prior_pics_flag is not equal to 1 and is not
             // inferred to be equal to 1, as specified in clause C.4.4.
             if !pic.ref_pic_marking.no_output_of_prior_pics_flag {
-                self.drain()?;
+                self.drain();
             } else {
                 // C.4.4 When no_output_of_prior_pics_flag is equal to 1 or is
                 // inferred to be equal to 1, all frame buffers in the DPB are
@@ -1309,6 +1388,9 @@ where
             self.codec.entry_pic_order_cnt = Some(pic.pic_order_cnt);
         }
 
+        if let Some(lone) = &mut self.codec.lone_reference {
+            lone.see_from(pic.frame_num, sps.max_frame_num());
+        }
         self.codec.dpb.update_pic_nums(
             u32::from(slice.header.frame_num),
             sps.max_frame_num(),
@@ -1351,11 +1433,14 @@ where
         }
 
         // Start by securing the backend picture before modifying our state.
-        let first_field = self.codec.find_first_field(&slice.header).map_err(|e| {
-            DecodeError::LostReferences(
-                anyhow::Error::new(e).context("while looking for first field"),
-            )
-        })?;
+        let first_field = self
+            .codec
+            .find_first_field(slice)
+            .inspect_err(|_| self.codec.reference_failed = true)
+            .map_err(|e| DecodeError::LostReferences(e.into()))?;
+        if first_field.is_none() {
+            self.close_field();
+        }
         let mut backend_pic = if let Some(first_field) = &first_field {
             self.backend.new_field_picture(timestamp, &first_field.1)
         } else {
@@ -1375,7 +1460,9 @@ where
             false => CurrentMacroblockTracking::NonSeparateColorPlane(0),
         };
 
-        if frame_num != self.codec.prev_ref_pic_info.frame_num
+        // A second field has the frame_num of its first one, which filled the gap before it.
+        if first_field.is_none()
+            && frame_num != self.codec.prev_ref_pic_info.frame_num
             && frame_num != (self.codec.prev_ref_pic_info.frame_num + 1) % pps.sps.max_frame_num()
         {
             self.handle_frame_num_gap(&pps.sps, frame_num, timestamp)?;
@@ -1400,7 +1487,15 @@ where
             &slice.header,
         )?;
 
-        Ok(CurrentPicState { pic, pps, backend_pic, ref_pic_lists, current_macroblock })
+        Ok(CurrentPicState {
+            pic,
+            pps,
+            backend_pic,
+            ref_pic_lists,
+            current_macroblock,
+            before_lost_picture: false,
+            told_of_doubt: false,
+        })
     }
 
     // Check whether first_mb_in_slice increases monotonically for the current
@@ -1457,6 +1552,19 @@ where
 
         let keeps_failed = self.backend.keeps_failed_pictures();
         let is_leading = self.codec.is_leading(&cur_pic.pic);
+
+        let has_lists = !matches!(slice.header.slice_type, SliceType::I | SliceType::Si);
+        let is_to_be_told = has_lists && !is_leading && !cur_pic.told_of_doubt;
+        if let Some(lone) = self.codec.lone_reference.as_ref().filter(|_| is_to_be_told) {
+            cur_pic.told_of_doubt = true;
+            let which = lone.missing(cur_pic.pic.field);
+            if keeps_failed {
+                self.backend.missing_reference(&mut cur_pic.backend_pic, which);
+            } else {
+                let why = anyhow!("the other field of a reference never came: {which:?}");
+                self.codec.note_fault(DecodeError::LostReferences(why));
+            }
+        }
 
         let (list0_indices, list1_indices, mut missing_refs) = self
             .codec
@@ -1603,15 +1711,15 @@ where
                     && cur_pic.pic.field != slice.header.field())
                     || (slice.header.first_mb_in_slice == 0) =>
             {
-                match self.finish_picture(cur_pic) {
-                    Ok(()) => (),
-                    Err(e @ DecodeError::LostReferences(_)) => return Err(e),
-                    // That picture's fault, not this slice's: it is reported once the
-                    // slice has started its own picture, which the caller would lose
-                    // with it otherwise.
-                    Err(fault) => self.codec.finish_fault = Some(fault),
+                let finished = self.finish_picture(cur_pic);
+                let begun = self.begin_picture(timestamp, slice, alloc_cb);
+                // That picture's fault, not this slice's: it is reported once the slice has
+                // started its own picture, which the caller would lose with it otherwise. If
+                // the slice needs that picture, it was refused just now.
+                if let Err(fault) = finished {
+                    self.codec.note_fault(fault);
                 }
-                self.begin_picture(timestamp, slice, alloc_cb)?
+                begun?
             }
             // This slice is part of the current picture.
             Some(cur_pic) => cur_pic,
@@ -1690,13 +1798,13 @@ where
                             if continues_picture && self.codec.skip_slices {
                                 return Ok(());
                             }
-                            self.codec.lose_picture(nal_ref_idc);
+                            self.lose_picture(nal_ref_idc);
                             return Err(DecodeError::LostReferences(anyhow!(err)));
                         }
                         if continues_picture && !self.codec.skip_slices {
                             self.codec.current_pic = None;
                         }
-                        self.codec.lose_picture(nal_ref_idc);
+                        self.lose_picture(nal_ref_idc);
                         return Err(DecodeError::ParseFrameError(err));
                     }
                 };
@@ -1710,7 +1818,7 @@ where
                         "Skipping a continuation slice (first_mb_in_slice={}) with no picture in progress",
                         slice.header.first_mb_in_slice
                     );
-                    self.codec.lose_picture(nal_ref_idc);
+                    self.lose_picture(nal_ref_idc);
                     return Err(DecodeError::LostReferences(anyhow!(
                         "slice with first_mb_in_slice {} has no picture in progress",
                         slice.header.first_mb_in_slice
@@ -1722,7 +1830,7 @@ where
                         e,
                         DecodeError::NotEnoughOutputBuffers(_) | DecodeError::CheckEvents
                     ) {
-                        self.codec.lose_picture(nal_ref_idc);
+                        self.lose_picture(nal_ref_idc);
                     }
                 })?;
             }
@@ -1768,7 +1876,9 @@ where
             {
                 // DRC occurs when an SPS packet is received that indicates an IDR,
                 // the format is different, and the decoder is already decoding frames.
-                self.flush()?;
+                // Reported when this SPS comes again.
+                let fault = self.end_stream().pop_front();
+                self.codec.faults_to_report.extend(fault);
                 self.decoding_state = DecodingState::FlushingForDRC;
                 // Start signaling the awaiting format event to process a format change.
                 self.awaiting_format_event.write(1).unwrap();
@@ -1809,26 +1919,17 @@ where
                 return Err(DecodeError::CheckEvents)
             }
             DecodingState::Decoding => {
-                let processed = self.process_nalu(timestamp, nalu, alloc_cb);
-                match (processed, self.codec.finish_fault.take()) {
-                    (processed, None) => processed?,
-                    // The slice comes again, and the fault is reported then.
-                    (
-                        Err(
-                            e @ (DecodeError::NotEnoughOutputBuffers(_) | DecodeError::CheckEvents),
-                        ),
-                        fault,
-                    ) => {
-                        self.codec.finish_fault = fault;
+                if let Err(e) = self.process_nalu(timestamp, nalu, alloc_cb) {
+                    // The slice comes again, and what waits is reported then.
+                    if matches!(
+                        e,
+                        DecodeError::NotEnoughOutputBuffers(_) | DecodeError::CheckEvents
+                    ) {
                         return Err(e);
                     }
-                    (processed, Some(fault)) => {
-                        if let Err(e) = processed {
-                            debug!("the picture after a failed one fails too: {e:#}");
-                        }
-                        return Err(fault);
-                    }
+                    self.codec.note_fault(e);
                 }
+                self.report_fault()?;
             }
         }
 
@@ -1836,17 +1937,10 @@ where
     }
 
     fn flush(&mut self) -> Result<(), DecodeError> {
-        let drained = self.drain();
-        self.codec.reference_failed = false;
-        self.codec.skip_slices = false;
-        self.codec.finish_fault = None;
-        self.codec.prev_ref_pic_info.restart_order_count();
-        self.codec.prev_pic_info.restart_order_count();
-        self.codec.entry_pic_order_cnt = None;
-        self.codec.dpb.rule.restart();
+        let fault = self.end_stream().pop_front();
         self.decoding_state = DecodingState::Reset;
 
-        drained
+        fault.map_or(Ok(()), Err)
     }
 
     fn finish_access_unit(&mut self) -> Result<(), DecodeError> {
@@ -1855,12 +1949,14 @@ where
         }
         self.codec.skip_slices = false;
         if let Some(cur_pic) = self.codec.current_pic.take() {
-            self.finish_picture(cur_pic)?;
+            if let Err(e) = self.finish_picture(cur_pic) {
+                self.codec.note_fault(e);
+            }
         }
         // What the client said since the last picture was finished can be enough for others.
         self.codec.dpb.output_ready(&mut self.ready_queue);
 
-        Ok(())
+        self.report_fault()
     }
 
     fn set_output_order(&mut self, order: OutputOrder) {

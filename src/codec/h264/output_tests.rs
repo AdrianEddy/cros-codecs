@@ -32,6 +32,9 @@ fn picture(field: Field, order_count: i32, first: Option<&RcPictureData>) -> RcP
 /// Store `pic` under `handle` as the decoder does, and answer what comes out.
 fn decode(dpb: &mut Dpb<i32>, pic: &RcPictureData, handle: i32) -> Vec<i32> {
     let mut out = Vec::new();
+    if !pic.borrow().is_second_field() {
+        dpb.close_field(&mut out);
+    }
     dpb.note_decoded(&pic.borrow());
     dpb.bump_as_needed(&pic.borrow(), &mut out);
     dpb.store_picture(pic.clone(), Some(handle)).unwrap();
@@ -108,8 +111,8 @@ fn a_complementary_pair_is_one_frame_and_nothing_overtakes_its_first_field() {
     // One that goes after it lets it out: its frame is decoded after 8 and shown after it.
     assert_eq!(decode(&mut dpb, &picture(Field::Top, 12, None), 12), [8]);
 
-    // Its second field never came. It isn't counted, and holds nothing back.
-    assert!(frame(&mut dpb, 20).is_empty());
+    // Its second field never came: it is a picture by itself.
+    assert_eq!(frame(&mut dpb, 20), [12]);
     assert_eq!(frame(&mut dpb, 16), [16]);
 }
 
@@ -164,6 +167,46 @@ fn two_frames_at_one_order_count_come_out_once_each() {
     assert_eq!(decode(&mut dpb, &picture(Field::Frame, 4, None), 1), [1]);
     assert_eq!(decode(&mut dpb, &picture(Field::Frame, 4, None), 2), [2]);
     assert!(drain(&mut dpb).is_empty());
+}
+
+/// A picture that is no reference, in a buffer of one frame that is full.
+fn beside_a_full_buffer(field: Field, order_count: i32) -> PictureData {
+    let mut pic = PictureData::default();
+    pic.field = field;
+    pic.pic_order_cnt = order_count;
+    pic
+}
+
+/// C.4.5.2: a picture is output without being stored only if it precedes all that wait. One at the
+/// same order count, as in a damaged stream, doesn't.
+#[test]
+fn a_picture_at_the_count_of_one_that_waits_comes_after_it() {
+    let mut dpb = Dpb::default();
+    dpb.set_limits(1, 1);
+    let mut out = Vec::new();
+    dpb.store_or_output(beside_a_full_buffer(Field::Frame, 4), Some(1), &mut out).unwrap();
+    dpb.store_or_output(beside_a_full_buffer(Field::Frame, 4), Some(2), &mut out).unwrap();
+    assert_eq!(out, [1]);
+    assert_eq!(drain(&mut dpb), [2]);
+}
+
+/// A field that was output without being stored counts for what the order is taken from: an index
+/// that has a picture come after one that it precedes is wrong.
+#[test]
+fn a_field_that_is_not_stored_is_noted_in_the_output_order() {
+    let mut dpb = dpb(1);
+    dpb.set_limits(1, 1);
+    dpb.set_interlaced(true);
+    let mut out = Vec::new();
+    // A reference that was shown fills the buffer.
+    dpb.rule.set_order(index(1, false));
+    assert_eq!(frame(&mut dpb, 0), [0]);
+    dpb.store_or_output(beside_a_full_buffer(Field::Top, 8), Some(8), &mut out).unwrap();
+    assert!(out.is_empty(), "its second field can follow");
+    dpb.close_field(&mut out);
+    assert_eq!(out, [8]);
+    dpb.note_decoded(&beside_a_full_buffer(Field::Frame, 4));
+    assert!(dpb.rule.is_disproved());
 }
 
 /// C.4.4: a frame that was shown and is no reference any more takes no room, so it pushes nothing

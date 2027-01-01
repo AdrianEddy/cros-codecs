@@ -14,6 +14,7 @@ use crate::decoder::stateless::DecodeError;
 use crate::decoder::stateless::StatelessDecoder;
 use crate::decoder::stateless::StatelessVideoDecoder;
 use crate::decoder::BlockingMode;
+use crate::decoder::DecodedHandle;
 use crate::decoder::DecoderEvent;
 
 #[derive(Default)]
@@ -189,8 +190,9 @@ impl Coded {
 /// A decoder that is given pictures one by one. A picture's time is its number in the stream.
 pub(super) struct Player {
     pub(super) decoder: StatelessDecoder<H264, HostBackend>,
-    /// The pictures that came out, by the time of their first field.
-    pub(super) shown: Vec<usize>,
+    /// The pictures that came out, by the time of their first field, each with its only field
+    /// where it has one only.
+    pub(super) shown: Vec<(usize, Option<Field>)>,
 }
 
 impl Player {
@@ -204,7 +206,7 @@ impl Player {
     fn take(&mut self) {
         while let Some(event) = self.decoder.next_event() {
             if let DecoderEvent::FrameReady(handle) = event {
-                self.shown.push(handle.picture.decoded_at as usize);
+                self.shown.push((handle.picture.decoded_at as usize, handle.only_field()));
             }
         }
     }
@@ -253,9 +255,56 @@ impl Player {
 }
 
 /// The NAL units of `units`, each with its start code.
-fn split(units: &[u8]) -> Vec<&[u8]> {
+pub(super) fn split(units: &[u8]) -> Vec<&[u8]> {
     let starts: Vec<_> =
         (0..units.len()).filter(|&i| units[i..].starts_with(&[0, 0, 0, 1])).collect();
     let ends = starts.iter().skip(1).copied().chain([units.len()]);
     starts.iter().zip(ends).map(|(&start, end)| &units[start..end]).collect()
+}
+
+pub(super) struct Random(pub(super) u64);
+
+impl Random {
+    pub(super) fn of(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    }
+
+    pub(super) fn below(&mut self, limit: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 32) as u32) % limit
+    }
+
+    pub(super) fn one_in(&mut self, n: u32) -> bool {
+        self.below(n) == 0
+    }
+
+    pub(super) fn pick<'a, T>(&mut self, of: &'a [T]) -> Option<&'a T> {
+        (!of.is_empty()).then(|| &of[self.below(of.len() as u32) as usize])
+    }
+}
+
+/// Run `check` for the seeds 1 to `seeds` on several threads, and add up what it answers.
+pub(super) fn for_each_seed<const N: usize>(
+    seeds: u64,
+    check: impl Fn(u64) -> [usize; N] + Sync,
+) -> [usize; N] {
+    const WORKERS: u64 = 8;
+    std::thread::scope(|scope| {
+        let check = &check;
+        let workers: Vec<_> = (1..=WORKERS)
+            .map(|first| {
+                let seeds = (first..=seeds).step_by(WORKERS as usize);
+                scope.spawn(move || {
+                    seeds.map(check).fold([0; N], |sum, n| std::array::from_fn(|i| sum[i] + n[i]))
+                })
+            })
+            .collect();
+        let sums = workers.into_iter().map(|worker| match worker.join() {
+            Ok(sum) => sum,
+            Err(panic) => std::panic::resume_unwind(panic),
+        });
+        sums.fold([0; N], |sum, n| std::array::from_fn(|i| sum[i] + n[i]))
+    })
 }

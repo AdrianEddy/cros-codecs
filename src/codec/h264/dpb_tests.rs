@@ -4,11 +4,13 @@
 
 //! Memory management control operations that name a picture the DPB does not
 //! hold: each reports the lookup that failed and leaves the DPB as it was, which
-//! is what lets the decoder skip it.
+//! is what lets the decoder skip it. And what a frame is whose fields are not
+//! marked alike.
 
 use super::Dpb;
 use super::MmcoError;
 use crate::codec::h264::parser::RefPicMarkingInner;
+use crate::codec::h264::picture::Field;
 use crate::codec::h264::picture::PictureData;
 use crate::codec::h264::picture::RcPictureData;
 use crate::codec::h264::picture::Reference;
@@ -62,4 +64,39 @@ fn mmco_1_without_that_short_term_picture_reports_a_short_term_lookup() {
 
     assert!(matches!(err, MmcoError::NoShortTermPic), "{err:?}");
     assert_eq!(*held.borrow().reference(), Reference::LongTerm, "the DPB is as it was");
+}
+
+/// 8.2.5.3 counts a frame with one field marked as a reference frame, 8.2.4.2.1 refers a frame to
+/// none such, and C.4.5.3 keeps its frame buffer until neither field is marked.
+#[test]
+fn a_frame_with_one_field_marked_keeps_its_buffer() {
+    for marked in [0, 1] {
+        let mut frame = PictureData::default();
+        frame.bottom_field_order_cnt = 1;
+        frame.set_reference(Reference::ShortTerm, false);
+        let mut dpb = Dpb::default();
+        dpb.set_limits(1, 0);
+        dpb.set_interlaced(true);
+        let mut out = Vec::new();
+        dpb.store_or_output(frame, Some(7), &mut out).unwrap();
+        dpb.output_ready(&mut out);
+        assert_eq!(out, [7]);
+        let current = PictureData::default();
+        assert_eq!(current.field, Field::Frame);
+        assert_eq!(dpb.build_ref_pic_lists(&current).ref_pic_list_p0, [0]);
+
+        let unmark = |dpb: &Dpb<i32>, i: usize| {
+            dpb.entries()[i].pic.borrow_mut().set_reference(Reference::None, false);
+        };
+        unmark(&dpb, 1 - marked);
+        dpb.bump_as_needed(&PictureData::default(), &mut out);
+        assert_eq!((dpb.len(), dpb.num_ref_frames()), (2, 1), "field {marked}");
+        assert!(!dpb.has_empty_frame_buffer());
+        assert!(dpb.build_ref_pic_lists(&current).ref_pic_list_p0.is_empty());
+
+        unmark(&dpb, marked);
+        dpb.bump_as_needed(&PictureData::default(), &mut out);
+        assert!(dpb.is_empty());
+        assert_eq!(out, [7]);
+    }
 }

@@ -50,6 +50,11 @@ impl OutputRule {
         self.order = order;
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_disproved(&self) -> bool {
+        self.index_disproved || self.limits_disproved
+    }
+
     /// The order counts start over.
     pub(crate) fn begin_sequence(&mut self) {
         self.last_output = None;

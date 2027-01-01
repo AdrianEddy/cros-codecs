@@ -112,6 +112,7 @@ pub(super) struct HostPicture {
     pub(super) missing_refs: Vec<MissingRef>,
     pub(super) hevc_present_pocs: Vec<i32>,
     pub(super) hevc_missing_pocs: Vec<(i32, bool)>,
+    pub(super) only_field: Cell<Option<Field>>,
     frame: Arc<HostFrame>,
 }
 
@@ -126,6 +127,10 @@ impl DecodedHandle for HostHandle {
 
     fn video_frame(&self) -> Arc<HostFrame> {
         Arc::clone(&self.picture.frame)
+    }
+
+    fn only_field(&self) -> Option<Field> {
+        self.picture.only_field.get()
     }
 
     fn timestamp(&self) -> u64 {
@@ -198,8 +203,6 @@ pub(super) struct Place {
     /// Whether it begins a coded video sequence, whose order counts start over.
     pub(super) begins_sequence: bool,
     pub(super) order_count: i32,
-    /// Whether it is one field of a frame.
-    pub(super) is_field: bool,
     /// Whether it is to be shown at all.
     pub(super) shown: bool,
     /// Whether it has those waiting before it discarded (`no_output_of_prior_pics_flag`).
@@ -213,8 +216,6 @@ pub(super) struct PlacedFrame {
     pub(super) second_field_at: Option<u64>,
     /// Its coded video sequence, by number, and its order count.
     pub(super) order: (u32, i32),
-    /// Both its fields came.
-    pub(super) whole: bool,
     pub(super) shown: bool,
     pub(super) discards_prior: bool,
 }
@@ -236,6 +237,8 @@ pub(super) struct HostBackend {
     /// Of every H.264 slice, the time of its picture and the fields it named as references, each
     /// by the time of the surface it lies in.
     pub(super) slices: RefCell<Vec<(u64, Vec<(usize, Field)>)>>,
+    /// Every missing H.264 reference it was told of, with the time of the picture.
+    pub(super) missing: RefCell<Vec<(u64, MissingRef)>>,
 }
 
 impl HostBackend {
@@ -299,7 +302,6 @@ impl HostBackend {
         match &picture.first_field {
             Some(first_field) => {
                 let frame = &mut placed[first_field.index];
-                frame.whole = true;
                 // The lower count is the frame's, in the sequence of the second field.
                 frame.order = if frame.order.0 == order.0 { frame.order.min(order) } else { order };
                 frame.second_field_at = Some(picture.timestamp);
@@ -308,7 +310,6 @@ impl HostBackend {
                 decoded_at: picture.timestamp,
                 second_field_at: None,
                 order,
-                whole: !place.is_field,
                 shown: place.shown,
                 discards_prior: place.discards_prior,
             }),
@@ -343,6 +344,7 @@ impl HostBackend {
                 missing_refs: picture.missing_refs,
                 hevc_present_pocs: picture.hevc_present_pocs,
                 hevc_missing_pocs: picture.hevc_missing_pocs,
+                only_field: Cell::new(None),
                 frame: Arc::new(picture.frame),
             }),
             timestamp: picture.timestamp,

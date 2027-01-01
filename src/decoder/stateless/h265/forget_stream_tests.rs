@@ -109,7 +109,6 @@ impl StatelessH265DecoderBackend for HostBackend {
         let place = Place {
             begins_sequence: picture_data.nalu_type.is_irap() && picture_data.no_rasl_output_flag,
             order_count: picture_data.pic_order_cnt_val,
-            is_field: false,
             shown: picture_data.pic_output_flag,
             discards_prior: picture_data.no_output_of_prior_pics_flag,
         };

@@ -197,8 +197,7 @@ fn wrong_with(decoded: &Decoded, indexed: bool) -> Option<String> {
     let frames = &decoded.frames;
     let discards_prior =
         |sequence| frames.iter().any(|f| f.order.0 == sequence + 1 && f.discards_prior);
-    let mut expected: Vec<usize> =
-        (0..frames.len()).filter(|&i| frames[i].whole && frames[i].shown).collect();
+    let mut expected: Vec<usize> = (0..frames.len()).filter(|&i| frames[i].shown).collect();
     let shown: Vec<usize> = decoded.outputs.iter().map(|o| o.index).collect();
     expected.retain(|i| shown.contains(i) || indexed || !discards_prior(frames[*i].order.0));
     expected.sort_by_key(|&i| (frames[i].order, i));

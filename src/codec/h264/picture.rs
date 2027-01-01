@@ -295,12 +295,6 @@ impl PictureData {
         self.field_rank = FieldRank::First(Rc::downgrade(other_field));
     }
 
-    /// Whether the current picture is the second field of a complementary ref pair.
-    pub fn is_second_field_of_complementary_ref_pair(&self) -> bool {
-        self.is_ref()
-            && matches!(self.field_rank(), FieldRank::Second(first_field) if first_field.borrow().is_ref())
-    }
-
     /// Set this picture's first field.
     pub(super) fn set_first_field_to(&mut self, other_field: &Rc<RefCell<Self>>) {
         self.field_rank = FieldRank::Second(other_field.clone());

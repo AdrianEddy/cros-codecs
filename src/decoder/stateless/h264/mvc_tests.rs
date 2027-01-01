@@ -90,7 +90,6 @@ impl StatelessH264DecoderBackend for HostBackend {
         let place = Place {
             begins_sequence: idr || resets,
             order_count: if resets { 0 } else { picture_data.pic_order_cnt },
-            is_field: !matches!(picture_data.field, Field::Frame),
             shown: true,
             discards_prior: idr && picture_data.ref_pic_marking.no_output_of_prior_pics_flag,
         };
@@ -118,6 +117,10 @@ impl StatelessH264DecoderBackend for HostBackend {
         Ok(())
     }
 
+    fn field_stays_alone(&mut self, first_field: &HostHandle, field: Field) {
+        first_field.picture.only_field.set(Some(field));
+    }
+
     fn submit_picture(&mut self, picture: PendingPicture) -> StatelessBackendResult<HostHandle> {
         self.submit(picture)
     }
@@ -127,6 +130,7 @@ impl StatelessH264DecoderBackend for HostBackend {
     }
 
     fn missing_reference(&mut self, picture: &mut PendingPicture, which: MissingRef) {
+        self.missing.borrow_mut().push((picture.timestamp(), which));
         picture.add_missing_ref(which);
     }
 }

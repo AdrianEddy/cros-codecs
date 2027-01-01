@@ -125,6 +125,11 @@ pub enum DecodeError {
     /// no IDR picture may have leading pictures, decoded after it and output before it, that refer
     /// to pictures from before it: those are no loss, but are not decoded right either, and are the
     /// client's to drop, after a seek too.
+    ///
+    /// One loss is only likely: an H.264 reference field whose second field never came. Every
+    /// picture after it that refers to others is reported, up to an IDR picture or memory management
+    /// control operation 5, and all are decoded all the same. A stream that leaves such fields out by
+    /// intent, which the standard allows, is reported wrongly, and right if the client goes on.
     #[error("reference pictures were lost: {0:#}")]
     LostReferences(anyhow::Error),
     #[error(transparent)]

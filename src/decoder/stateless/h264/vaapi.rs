@@ -569,6 +569,10 @@ impl<V: VideoFrame> StatelessH264DecoderBackend for VaapiBackend<V> {
         Ok(())
     }
 
+    fn field_stays_alone(&mut self, first_field: &Self::Handle, field: Field) {
+        first_field.keep_only_field(field);
+    }
+
     fn submit_picture(&mut self, picture: Self::Picture) -> StatelessBackendResult<Self::Handle> {
         self.process_picture::<H264>(picture)
     }

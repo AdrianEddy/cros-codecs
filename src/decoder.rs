@@ -53,6 +53,7 @@ pub(crate) mod event_signal_stub {
 
 pub use crate::BlockingMode;
 
+use crate::codec::h264::picture::Field;
 use crate::video_frame::VideoFrame;
 use crate::DecodedFormat;
 use crate::Rect;
@@ -141,6 +142,13 @@ pub trait DecodedHandle {
         self.video_frame()
     }
 
+    /// The field that the picture has, where its other one never came (H.264). Such a picture is
+    /// incomplete: the other lines of the frame hold what was there before, and nobody fills them,
+    /// so a client shouldn't show it as a good one. `None` for a whole picture.
+    fn only_field(&self) -> Option<Field> {
+        None
+    }
+
     /// Returns the timestamp of the unit this output belongs to: the `timestamp` that
     /// [`decode`](stateless::StatelessVideoDecoder::decode) was given for the unit that
     /// shows the picture. A picture an AV1 or VP9 `show_existing_frame` shows comes out
@@ -186,6 +194,10 @@ where
         // split, e.g. AV1 film grain) so the seam survives `DynDecodedHandle`
         // boxing (`into_trait_object`).
         self.as_ref().display_frame()
+    }
+
+    fn only_field(&self) -> Option<Field> {
+        self.as_ref().only_field()
     }
 
     fn timestamp(&self) -> u64 {
