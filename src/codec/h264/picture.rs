@@ -271,6 +271,15 @@ impl PictureData {
         }
     }
 
+    /// Derive `LongTermPicNum`, the number by which a picture coded as `current` names this one
+    /// (8.2.4.1).
+    pub(super) fn derive_long_term_pic_num(&mut self, current: Field) {
+        self.long_term_pic_num = match current {
+            Field::Frame => self.long_term_frame_idx,
+            field => 2 * self.long_term_frame_idx + u32::from(field == self.field),
+        };
+    }
+
     /// Get a reference to the picture's other field, if there is any
     /// and its reference is still valid.
     pub fn other_field(&self) -> Option<Rc<RefCell<PictureData>>> {

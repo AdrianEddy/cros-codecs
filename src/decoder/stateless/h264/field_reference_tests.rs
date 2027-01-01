@@ -61,3 +61,27 @@ fn both_fields_of_a_pair_keep_their_long_term_index() {
         }
     }
 }
+
+/// operation 3 before it.
+#[test]
+fn an_operation_names_a_picture_by_the_index_it_just_got() {
+    let frame = |frame_num| Coded::new(Shape::Frame, true, frame_num, 4 * frame_num);
+    // Frame 1 gets index 1, and loses its marking.
+    let second = Coded { operations: vec![vec![4, 2], vec![3, 0, 1], vec![2, 1]], ..frame(2) };
+    let last = frame(3).with(Slice::P(4));
+    let named = references(&[Coded::idr(Shape::Frame), frame(1), second, last]);
+    assert_eq!(named, [(2, FRAME), (0, FRAME)]);
+}
+
+/// 8.2.4.2.4: both lists of a B field end with the long-term fields.
+#[test]
+fn both_lists_of_a_b_field_have_the_long_term_fields() {
+    let long_term = Coded { operations: long_term(), ..Coded::new(Shape::Frame, true, 1, 8) };
+    let last = Coded::new(Shape::Top, false, 2, 4).with(Slice::B(4, 4));
+    let named = references(&[Coded::idr(Shape::Frame), long_term, last]);
+    let short_term = [(0, Field::Top), (0, Field::Bottom)];
+    let long_term = [(1, Field::Top), (1, Field::Bottom)];
+    // Being the same, they begin with the first two entries the other way round.
+    let swapped = [short_term[1], short_term[0]];
+    assert_eq!(named, [short_term, long_term, swapped, long_term].concat());
+}

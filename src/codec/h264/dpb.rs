@@ -487,13 +487,7 @@ impl<T: Clone> Dpb<T> {
             }
 
             if *pic.reference() == Reference::LongTerm {
-                pic.long_term_pic_num = if current_pic.field == Field::Frame {
-                    pic.long_term_frame_idx
-                } else if current_pic.field == pic.field {
-                    2 * pic.long_term_frame_idx + 1
-                } else {
-                    2 * pic.long_term_frame_idx
-                };
+                pic.derive_long_term_pic_num(current_pic.field);
             } else {
                 pic.frame_num_wrap = if pic.frame_num > frame_num {
                     pic.frame_num as i32 - max_frame_num as i32
@@ -728,6 +722,8 @@ impl<T: Clone> Dpb<T> {
         let to_mark_as_long = &self.entries[to_mark_as_long_pos].pic;
         to_mark_as_long.borrow_mut().set_reference(Reference::LongTerm, is_frame);
         to_mark_as_long.borrow_mut().long_term_frame_idx = long_term_frame_idx;
+        // An operation 2 of this picture can name it already.
+        to_mark_as_long.borrow_mut().derive_long_term_pic_num(pic.field);
 
         if let Some(other_field) = to_mark_as_long.borrow().other_field() {
             let mut other_field = other_field.borrow_mut();
@@ -1316,7 +1312,8 @@ impl<T: Clone> Dpb<T> {
             field,
             Reference::LongTerm,
             include_nonexisting,
-            &mut ref_frame_list_long_term,
+            // It is emptied, and list 1 has the long-term fields too.
+            &mut ref_frame_list_long_term.clone(),
             &mut ref_pic_list_b0,
         );
 
