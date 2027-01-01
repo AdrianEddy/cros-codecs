@@ -2,12 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A flush whose pending picture's submit fails leaves the rest of the flush to the next one,
-//! which drains the pictures the DPB held and resets the decoder, as the first would have had
-//! the submit gone through. The failed submit already took the picture, so the next flush makes
-//! no backend call for it and never outputs it. A client that flushes again after such a fault on
-//! the picture alone (the end of a stream, a seek that discards the picture) relies on this:
-//! oxivideo's VA-API lane does, at its end-of-stream drain and at a seek.
+//! A flush whose pending picture's submit fails is a whole flush: it drains the pictures the DPB
+//! held, resets the decoder, and then returns the fault. The failed picture never comes out. A
+//! client that flushes again after such a fault gets nothing more, and no fault.
 //!
 //! H.264 and H.265, each on the host-only backend (`host_backend`), which decodes nothing,
 //! numbers the pictures it is asked for and fails one submit when asked, fed one NAL unit at a
@@ -139,11 +136,10 @@ where
 }
 
 /// The stream `units` decoded whole, its last picture still pending at the flush, whose submit
-/// fails: that flush fails and outputs nothing; the next one drains every picture the DPB held,
-/// in the order a decode with no fault outputs them, the failed picture never among them, and
-/// resets the decoder: with no backend call, and a picture after it decodes only from an IDR
-/// picture on, as after any flush.
-fn a_flush_after_a_failed_submit_drains_and_resets<C>(units: &[Unit])
+/// fails: that flush fails, drains every picture the DPB held, in the order a decode with no fault
+/// outputs them, the failed picture never among them, and resets the decoder: a picture after it
+/// decodes only from an IDR picture on, as after any flush.
+fn a_flush_with_a_failed_submit_drains_and_resets<C>(units: &[Unit])
 where
     C: StatelessCodec,
     C::DecoderState<HostHandle, PendingPicture>: Default,
@@ -173,11 +169,7 @@ where
 
     decoder.backend.fail_next_submit();
     decoder.flush().expect_err("the flush whose pending picture's submit fails");
-    assert_eq!(take_pictures(&mut decoder), Vec::<u64>::new(), "the failed flush drains nothing");
     assert_eq!(decoder.backend.submitted(), submitted, "the failed picture was not decoded");
-
-    decoder.flush().expect("the flush after the failed one");
-    assert_eq!(decoder.backend.submitted(), submitted, "the second flush submits nothing");
     outputs.extend(take_pictures(&mut decoder));
     let expected: Vec<u64> = clean_order.iter().copied().filter(|p| *p != last).collect();
     assert_eq!(outputs, expected, "every picture but the failed one, in the clean decode's order");
@@ -189,7 +181,7 @@ where
     assert_eq!((inter.len(), key.len()), (1, 1), "the stream has an IDR picture and another");
     let mut after = Vec::new();
     feed(&mut decoder, base, inter, &mut after);
-    decoder.flush().expect("a flush of nothing decoded");
+    decoder.flush().expect("a flush of nothing decoded, and the fault was told");
     after.extend(take_pictures(&mut decoder));
     assert_eq!(after, Vec::<u64>::new(), "a reset decoder decodes no picture before an IDR one");
     assert_eq!(decoder.backend.submitted(), submitted, "nothing decoded before the IDR picture");
@@ -201,13 +193,13 @@ where
 }
 
 #[test]
-fn an_h264_flush_after_a_failed_submit_drains_and_resets() {
+fn an_h264_flush_with_a_failed_submit_drains_and_resets() {
     let units = h264_units(include_bytes!("../../codec/h264/test_data/64x64-I-P-B-P-high.h264"));
-    a_flush_after_a_failed_submit_drains_and_resets::<H264>(&units);
+    a_flush_with_a_failed_submit_drains_and_resets::<H264>(&units);
 }
 
 #[test]
-fn an_h265_flush_after_a_failed_submit_drains_and_resets() {
+fn an_h265_flush_with_a_failed_submit_drains_and_resets() {
     let units = h265_units(include_bytes!("../../codec/h265/test_data/64x64-I-P-B-P.h265"));
-    a_flush_after_a_failed_submit_drains_and_resets::<H265>(&units);
+    a_flush_with_a_failed_submit_drains_and_resets::<H265>(&units);
 }

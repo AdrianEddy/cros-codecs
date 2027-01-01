@@ -1006,18 +1006,18 @@ where
         Ok(())
     }
 
-    /// Drain the decoder, processing all pending frames.
+    /// Drain the decoder, processing all pending frames. It is drained too where the picture in
+    /// progress fails.
     fn drain(&mut self) -> anyhow::Result<()> {
         log::debug!("Draining the decoder");
 
         // Finish the current picture if there is one pending.
-        if let Some(cur_pic) = self.codec.current_pic.take() {
-            self.finish_picture(cur_pic)?;
-        }
+        let current_pic = self.codec.current_pic.take();
+        let finished = current_pic.map_or(Ok(()), |cur_pic| self.finish_picture(cur_pic));
 
         self.codec.dpb.drain(&mut self.ready_queue);
 
-        Ok(())
+        finished
     }
 
     fn clear_ref_lists(&mut self) {
@@ -1546,7 +1546,7 @@ where
     }
 
     fn flush(&mut self) -> Result<(), DecodeError> {
-        self.drain()?;
+        let drained = self.drain();
         self.decoding_state = DecodingState::Reset;
         // A flush ends the coded video sequence as an end of sequence NAL unit
         // does: whatever is decoded next starts from random access (a seek),
@@ -1562,7 +1562,7 @@ where
         self.codec.pending_pps.clear();
         self.codec.dpb.rule.restart();
 
-        Ok(())
+        Ok(drained?)
     }
 
     fn finish_access_unit(&mut self) -> Result<(), DecodeError> {

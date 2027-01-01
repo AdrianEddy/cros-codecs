@@ -1120,15 +1120,15 @@ where
         self.coded_resolution = Resolution::from((sps.width(), sps.height()));
     }
 
+    /// All that was decoded comes out, also where the picture in progress fails.
     fn drain(&mut self) -> Result<(), DecodeError> {
         // Finish the current picture if there is one pending.
-        if let Some(cur_pic) = self.codec.current_pic.take() {
-            self.finish_picture(cur_pic)?;
-        }
+        let current_pic = self.codec.current_pic.take();
+        let finished = current_pic.map_or(Ok(()), |cur_pic| self.finish_picture(cur_pic));
 
         self.codec.dpb.drain(&mut self.ready_queue);
 
-        Ok(())
+        finished
     }
 
     /// Adds picture to the ready queue if it could not be added to the DPB.
@@ -1836,7 +1836,7 @@ where
     }
 
     fn flush(&mut self) -> Result<(), DecodeError> {
-        self.drain()?;
+        let drained = self.drain();
         self.codec.reference_failed = false;
         self.codec.skip_slices = false;
         self.codec.finish_fault = None;
@@ -1846,7 +1846,7 @@ where
         self.codec.dpb.rule.restart();
         self.decoding_state = DecodingState::Reset;
 
-        Ok(())
+        drained
     }
 
     fn finish_access_unit(&mut self) -> Result<(), DecodeError> {
