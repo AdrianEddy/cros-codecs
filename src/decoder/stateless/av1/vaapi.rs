@@ -524,12 +524,12 @@ impl<V: VideoFrame> StatelessAV1DecoderBackend for VaapiBackend<V> {
             let display = alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?;
             VaapiPicture::new_with_display(
                 timestamp,
-                Rc::clone(self.context()?),
+                self.context_of_new_frame()?,
                 reconstruct,
                 display,
             )?
         } else {
-            VaapiPicture::new(timestamp, Rc::clone(self.context()?), reconstruct)?
+            VaapiPicture::new(timestamp, self.context_of_new_frame()?, reconstruct)?
         };
         picture.set_visible_rect(visible_rect(hdr));
         Ok(picture)

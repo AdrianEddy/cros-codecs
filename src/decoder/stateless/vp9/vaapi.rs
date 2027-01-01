@@ -245,11 +245,9 @@ impl<V: VideoFrame> StatelessVp9DecoderBackend for VaapiBackend<V> {
             <<Self as StatelessDecoderBackend>::Handle as DecodedHandle>::Frame,
         >,
     ) -> NewPictureResult<Self::Picture> {
-        let context = self.context()?;
-
         Ok(VaapiPicture::new(
             timestamp,
-            Rc::clone(context),
+            self.context_of_new_frame()?,
             alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?,
         )?)
     }

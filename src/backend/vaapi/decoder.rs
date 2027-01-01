@@ -288,11 +288,16 @@ pub(crate) struct NegotiatedSequence {
     /// `display_resolution`, and every picture of the sequence that has none of its own
     /// ([`VaapiPicture::set_visible_rect`]) carries it.
     pub(crate) visible: Rect,
+    profile: i32,
+    rt_format: u32,
     pub(crate) context: Rc<Context>,
 }
 
 /// What [`VaapiBackend::on_submit`] calls.
 type OnSubmit<V> = Box<dyn Fn(&VaapiDecodedHandle<V>)>;
+
+/// What [`VaapiBackend::renew_context_when`] asks.
+type RenewContext = Box<dyn Fn() -> bool>;
 
 pub struct VaapiBackend<V: VideoFrame> {
     pub display: Rc<Display>,
@@ -304,6 +309,9 @@ pub struct VaapiBackend<V: VideoFrame> {
     // TODO: We should try to support context reuse
     _supports_context_reuse: bool,
     on_submit: Option<OnSubmit<V>>,
+    renew_context: Option<RenewContext>,
+    /// A new context was asked for, and isn't made yet.
+    context_is_due: bool,
 }
 
 /// Maps a stream `RT_FORMAT` to the [`DecodedFormat`] of the native
@@ -346,6 +354,8 @@ impl<V: VideoFrame> VaapiBackend<V> {
             sequence: None,
             _supports_context_reuse: supports_context_reuse,
             on_submit: None,
+            renew_context: None,
+            context_is_due: false,
         }
     }
 
@@ -359,6 +369,28 @@ impl<V: VideoFrame> VaapiBackend<V> {
     pub fn on_submit(mut self, seen: impl Fn(&VaapiDecodedHandle<V>) + 'static) -> Self {
         self.on_submit = Some(Box::new(seen));
         self
+    }
+
+    /// Ask `is_due` before each new frame, a pair of fields being one, whether it is decoded in a new
+    /// decode context. That is for a driver which holds on to something from before a restart. It is
+    /// only right for a frame that refers to none before it, as the first one after a flush.
+    pub fn renew_context_when(mut self, is_due: impl Fn() -> bool + 'static) -> Self {
+        self.renew_context = Some(Box::new(is_due));
+        self
+    }
+
+    /// The decode context for a new frame. Where a new one is due and can't be made, that is an error
+    /// for this frame and the next ones, until there is one.
+    pub(crate) fn context_of_new_frame(&mut self) -> anyhow::Result<Rc<Context>> {
+        self.context_is_due |= self.renew_context.as_ref().is_some_and(|is_due| is_due());
+        if self.context_is_due {
+            let sequence = self.negotiated()?;
+            let size = sequence.stream_info.coded_resolution;
+            let context = self.create_context(sequence.profile, sequence.rt_format, size)?;
+            self.sequence.as_mut().expect("negotiated").context = context;
+            self.context_is_due = false;
+        }
+        Ok(Rc::clone(self.context()?))
     }
 
     /// The decode context of the current sequence.
@@ -388,6 +420,7 @@ impl<V: VideoFrame> VaapiBackend<V> {
         let sequence =
             self.negotiate(stream_params).map_err(StatelessBackendError::SequenceNegotiation)?;
         self.sequence = Some(sequence);
+        self.context_is_due = false;
         Ok(())
     }
 
@@ -417,9 +450,17 @@ impl<V: VideoFrame> VaapiBackend<V> {
             display_resolution: Resolution::from(visible),
             min_num_frames: stream_params.min_num_surfaces(),
         };
-        let Resolution { width, height } = stream_info.coded_resolution;
-
         // TODO: Handle context re-use
+        let context = self.create_context(profile, rt_format, stream_info.coded_resolution)?;
+        Ok(NegotiatedSequence { stream_info, visible, profile, rt_format, context })
+    }
+
+    fn create_context(
+        &self,
+        profile: i32,
+        rt_format: u32,
+        Resolution { width, height }: Resolution,
+    ) -> anyhow::Result<Rc<Context>> {
         let config = self
             .display
             .create_config(
@@ -435,13 +476,11 @@ impl<V: VideoFrame> VaapiBackend<V> {
                     "creating the VA decode config (VAProfile {profile}, RT format {rt_format:#x})"
                 )
             })?;
-        let context = self
-            .display
+        self.display
             .create_context::<<V as VideoFrame>::MemDescriptor>(&config, width, height, None, true)
             .with_context(|| {
                 format!("creating the {width}x{height} VA decode context (VAProfile {profile})")
-            })?;
-        Ok(NegotiatedSequence { stream_info, visible, context })
+            })
     }
 
     pub(crate) fn process_picture<Codec: StatelessCodec>(

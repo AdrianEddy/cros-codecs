@@ -600,7 +600,7 @@ impl<V: VideoFrame> StatelessH264DecoderBackend for VaapiBackend<V> {
     ) -> NewPictureResult<Self::Picture> {
         Ok(VaapiPicture::new(
             timestamp,
-            Rc::clone(self.context()?),
+            self.context_of_new_frame()?,
             alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?,
         )?)
     }
