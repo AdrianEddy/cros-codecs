@@ -38,7 +38,6 @@ mod v4l2;
 mod vaapi;
 
 use std::collections::btree_map::Entry;
-use std::collections::VecDeque;
 use std::io::Cursor;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::AsFd;
@@ -74,6 +73,7 @@ use crate::codec::h264::picture::Reference;
 use crate::codec::output_order::OutputOrder;
 use crate::decoder::stateless::DecodeError;
 use crate::decoder::stateless::DecodingState;
+use crate::decoder::stateless::Faults;
 use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::StatelessBackendResult;
 use crate::decoder::stateless::StatelessCodec;
@@ -422,10 +422,7 @@ pub struct H264DecoderState<H: DecodedHandle, P> {
     /// So every picture with reference lists is in doubt, up to an IDR picture or operation 5, and
     /// the client is told so. It is decoded all the same: a stream can have such fields by intent.
     lone_reference: Option<LoneReference>,
-    /// The faults that the client wasn't told of yet, the oldest first. A call reports one, so that
-    /// each keeps its kind, and the next call reports the next one
-    /// ([`StatelessDecoder::report_fault`]).
-    faults_to_report: VecDeque<DecodeError>,
+    faults: Faults,
 }
 
 impl<H, P> Default for H264DecoderState<H, P>
@@ -446,7 +443,7 @@ where
             reference_failed: false,
             skip_slices: false,
             lone_reference: None,
-            faults_to_report: VecDeque::new(),
+            faults: Faults::default(),
         }
     }
 }
@@ -1028,17 +1025,6 @@ where
         Ok((ref_pic_list0, ref_pic_list1, missing))
     }
 
-    /// The client hears of `fault` in its turn. Losses that wait together are one: they ask the same of
-    /// the client, and the flush that follows a report of one has nothing left to report.
-    fn note_fault(&mut self, fault: DecodeError) {
-        match (self.faults_to_report.back_mut(), fault) {
-            (Some(DecodeError::LostReferences(waiting)), DecodeError::LostReferences(why)) => {
-                *waiting = anyhow!("{waiting:#}; {why:#}");
-            }
-            (_, fault) => self.faults_to_report.push_back(fault),
-        }
-    }
-
     /// 8.2.5.4: apply the picture's memory management control operations.
     ///
     /// An operation on a picture the DPB does not hold is skipped with a
@@ -1160,10 +1146,10 @@ where
             // from before. But the format is that of the last SPS, and a reference that failed since
             // then can be the IDR picture that was to begin it.
             let reference_failed = self.codec.reference_failed;
-            let mut faults = self.end_stream().into_iter();
+            let mut faults = self.end_stream().0.into_iter();
             self.codec.reference_failed = reference_failed;
             let fault = faults.find(|fault| !matches!(fault, DecodeError::LostReferences(_)));
-            self.codec.faults_to_report.extend(fault);
+            self.codec.faults.0.extend(fault);
             self.backend.new_sequence(sps)?;
             self.await_format_change(sps.clone());
         }
@@ -1183,7 +1169,7 @@ where
         // Finish the current picture if there is one pending.
         if let Some(cur_pic) = self.codec.current_pic.take() {
             if let Err(e) = self.finish_picture(cur_pic) {
-                self.codec.note_fault(e);
+                self.codec.faults.note(e);
             }
         }
 
@@ -1193,7 +1179,7 @@ where
 
     /// Nothing that comes refers to what was decoded: all of that comes out, and only the parameter
     /// sets stay. The faults that the client wasn't told of are returned.
-    fn end_stream(&mut self) -> VecDeque<DecodeError> {
+    fn end_stream(&mut self) -> Faults {
         self.drain();
         self.codec.reference_failed = false;
         self.codec.skip_slices = false;
@@ -1203,7 +1189,7 @@ where
         self.codec.entry_pic_order_cnt = None;
         self.codec.dpb.rule.restart();
 
-        std::mem::take(&mut self.codec.faults_to_report)
+        std::mem::take(&mut self.codec.faults)
     }
 
     /// The picture of a slice of `nal_ref_idc` is not decoded, a slice of it having been refused
@@ -1217,10 +1203,6 @@ where
             Some(current) => current.before_lost_picture = true,
             None => self.lose_sight_of_field(),
         }
-    }
-
-    fn report_fault(&mut self) -> Result<(), DecodeError> {
-        self.codec.faults_to_report.pop_front().map_or(Ok(()), Err)
     }
 
     /// A picture was lost after the field that waits for its second one, if there is one.
@@ -1562,7 +1544,7 @@ where
                 self.backend.missing_reference(&mut cur_pic.backend_pic, which);
             } else {
                 let why = anyhow!("the other field of a reference never came: {which:?}");
-                self.codec.note_fault(DecodeError::LostReferences(why));
+                self.codec.faults.note(DecodeError::LostReferences(why));
             }
         }
 
@@ -1717,7 +1699,7 @@ where
                 // started its own picture, which the caller would lose with it otherwise. If
                 // the slice needs that picture, it was refused just now.
                 if let Err(fault) = finished {
-                    self.codec.note_fault(fault);
+                    self.codec.faults.note(fault);
                 }
                 begun?
             }
@@ -1877,8 +1859,8 @@ where
                 // DRC occurs when an SPS packet is received that indicates an IDR,
                 // the format is different, and the decoder is already decoding frames.
                 // Reported when this SPS comes again.
-                let fault = self.end_stream().pop_front();
-                self.codec.faults_to_report.extend(fault);
+                let fault = self.end_stream().0.pop_front();
+                self.codec.faults.0.extend(fault);
                 self.decoding_state = DecodingState::FlushingForDRC;
                 // Start signaling the awaiting format event to process a format change.
                 self.awaiting_format_event.write(1).unwrap();
@@ -1927,9 +1909,9 @@ where
                     ) {
                         return Err(e);
                     }
-                    self.codec.note_fault(e);
+                    self.codec.faults.note(e);
                 }
-                self.report_fault()?;
+                self.codec.faults.report()?;
             }
         }
 
@@ -1937,10 +1919,10 @@ where
     }
 
     fn flush(&mut self) -> Result<(), DecodeError> {
-        let fault = self.end_stream().pop_front();
+        let mut faults = self.end_stream();
         self.decoding_state = DecodingState::Reset;
 
-        fault.map_or(Ok(()), Err)
+        faults.report()
     }
 
     fn finish_access_unit(&mut self) -> Result<(), DecodeError> {
@@ -1950,13 +1932,13 @@ where
         self.codec.skip_slices = false;
         if let Some(cur_pic) = self.codec.current_pic.take() {
             if let Err(e) = self.finish_picture(cur_pic) {
-                self.codec.note_fault(e);
+                self.codec.faults.note(e);
             }
         }
         // What the client said since the last picture was finished can be enough for others.
         self.codec.dpb.output_ready(&mut self.ready_queue);
 
-        self.report_fault()
+        self.codec.faults.report()
     }
 
     fn set_output_order(&mut self, order: OutputOrder) {

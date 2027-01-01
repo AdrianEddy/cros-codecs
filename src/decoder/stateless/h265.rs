@@ -5,6 +5,8 @@
 #[cfg(test)]
 mod empty_ref_pic_set_tests;
 #[cfg(test)]
+mod faults_at_an_entry_tests;
+#[cfg(test)]
 pub(super) mod forget_stream_tests;
 #[cfg(test)]
 mod format_change_tests;
@@ -55,6 +57,7 @@ use crate::codec::h265::picture::Reference;
 use crate::codec::output_order::OutputOrder;
 use crate::decoder::stateless::DecodeError;
 use crate::decoder::stateless::DecodingState;
+use crate::decoder::stateless::Faults;
 use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::StatelessBackendResult;
 use crate::decoder::stateless::StatelessCodec;
@@ -645,6 +648,8 @@ pub struct H265DecoderState<H: DecodedHandle, P> {
     /// picture begins (after a dropped RASL picture, a failed slice, or a stray continuation).
     skip_slices: bool,
 
+    faults: Faults,
+
     pending_pps: PendingPpsTable,
 }
 
@@ -668,6 +673,7 @@ where
             last_independent_slice_header: Default::default(),
             current_pic: Default::default(),
             skip_slices: false,
+            faults: Default::default(),
             pending_pps: Default::default(),
         }
     }
@@ -685,6 +691,9 @@ where
 ///
 /// Only the base layer is decoded: the NAL units of the other layers of a multilayer stream
 /// (MV-HEVC's other views, an alpha layer) are processed by dropping them.
+///
+/// A call returns one error. If there is another one, the next call returns it, but none is left after
+/// a flush.
 pub struct H265;
 
 impl StatelessCodec for H265 {
@@ -712,7 +721,7 @@ where
 
     /// Apply the parameters of `sps` to the decoder.
     fn apply_sps(&mut self, sps: &Sps) -> anyhow::Result<()> {
-        self.drain()?;
+        self.drain();
         self.codec.negotiation_info = NegotiationInfo::from(sps);
 
         let max_dpb_size = std::cmp::min(sps.max_dpb_size(), 16);
@@ -1006,18 +1015,21 @@ where
         Ok(())
     }
 
-    /// Drain the decoder, processing all pending frames. It is drained too where the picture in
-    /// progress fails.
-    fn drain(&mut self) -> anyhow::Result<()> {
+    /// Drain the decoder, processing all pending frames. If the picture in progress fails, that is one
+    /// more fault to report.
+    fn drain(&mut self) {
         log::debug!("Draining the decoder");
 
-        // Finish the current picture if there is one pending.
-        let current_pic = self.codec.current_pic.take();
-        let finished = current_pic.map_or(Ok(()), |cur_pic| self.finish_picture(cur_pic));
-
+        self.finish_current_picture();
         self.codec.dpb.drain(&mut self.ready_queue);
+    }
 
-        finished
+    fn finish_current_picture(&mut self) {
+        if let Some(cur_pic) = self.codec.current_pic.take() {
+            if let Err(fault) = self.finish_picture(cur_pic) {
+                self.codec.faults.note(fault.into());
+            }
+        }
     }
 
     fn clear_ref_lists(&mut self) {
@@ -1046,7 +1058,7 @@ where
     ) -> anyhow::Result<()> {
         if cur_pic.nalu_type.is_irap() && cur_pic.no_rasl_output_flag {
             // Empty by now where the picture has them discarded (`begin_picture`).
-            self.drain()?;
+            self.drain();
         } else {
             self.codec.dpb.output_before_decoding(sps, &mut self.ready_queue);
         }
@@ -1226,7 +1238,7 @@ where
 
         if Self::negotiation_possible(sps, &self.codec.dpb, &self.codec.negotiation_info) {
             // Make sure all the frames we decoded so far are in the ready queue.
-            self.drain()?;
+            self.drain();
             let sps = match renegotiation_type {
                 RenegotiationType::CurrentSps => {
                     self.codec.parser.get_sps(self.codec.cur_sps_id).context("Invalid SPS")?
@@ -1383,13 +1395,15 @@ where
                     self.codec.last_independent_slice_header = Some(slice.header.clone());
                 }
 
+                if first_slice_segment_in_pic_flag {
+                    // If that picture fails, it isn't this slice's fault: it is reported once the
+                    // slice has started its own picture, which the caller would lose with it
+                    // otherwise.
+                    self.finish_current_picture();
+                }
                 let cur_pic = match self.codec.current_pic.take() {
                     // No current picture, start a new one.
                     None => self.begin_picture(timestamp, &slice, alloc_cb),
-                    Some(cur_pic) if first_slice_segment_in_pic_flag => {
-                        self.finish_picture(cur_pic)?;
-                        self.begin_picture(timestamp, &slice, alloc_cb)
-                    }
                     Some(cur_pic) => Ok(Some(cur_pic)),
                 }
                 .inspect_err(|e| {
@@ -1537,7 +1551,17 @@ where
                 if let Some(sps_id) = parsed_sps_id {
                     self.activate_pending_pps(sps_id)?;
                 } else {
-                    self.process_nalu(timestamp, nalu, alloc_cb)?;
+                    if let Err(e) = self.process_nalu(timestamp, nalu, alloc_cb) {
+                        // The slice comes again, and what waits is reported then.
+                        if matches!(
+                            e,
+                            DecodeError::NotEnoughOutputBuffers(_) | DecodeError::CheckEvents
+                        ) {
+                            return Err(e);
+                        }
+                        self.codec.faults.note(e);
+                    }
+                    self.codec.faults.report()?;
                 }
             }
         }
@@ -1546,7 +1570,7 @@ where
     }
 
     fn flush(&mut self) -> Result<(), DecodeError> {
-        let drained = self.drain();
+        self.drain();
         self.decoding_state = DecodingState::Reset;
         // A flush ends the coded video sequence as an end of sequence NAL unit
         // does: whatever is decoded next starts from random access (a seek),
@@ -1562,7 +1586,8 @@ where
         self.codec.pending_pps.clear();
         self.codec.dpb.rule.restart();
 
-        Ok(drained?)
+        // What is left is of the stream that ends.
+        std::mem::take(&mut self.codec.faults).report()
     }
 
     fn finish_access_unit(&mut self) -> Result<(), DecodeError> {
@@ -1571,15 +1596,13 @@ where
         }
         self.codec.skip_slices = false;
         self.codec.last_independent_slice_header = None;
-        if let Some(cur_pic) = self.codec.current_pic.take() {
-            self.finish_picture(cur_pic)?;
-        }
+        self.finish_current_picture();
         // What the client said since the last picture was finished can be enough for others.
         if let Some(sps) = &self.codec.active_sps {
             self.codec.dpb.output_ready(sps, &mut self.ready_queue);
         }
 
-        Ok(())
+        self.codec.faults.report()
     }
 
     fn set_output_order(&mut self, order: OutputOrder) {

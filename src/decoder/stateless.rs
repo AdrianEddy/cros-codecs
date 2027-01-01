@@ -17,6 +17,7 @@ pub mod h265;
 pub mod vp8;
 pub mod vp9;
 
+use std::collections::VecDeque;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::AsFd;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -136,6 +137,28 @@ pub enum DecodeError {
     DecoderError(#[from] anyhow::Error),
     #[error(transparent)]
     BackendError(#[from] StatelessBackendError),
+}
+
+/// The faults that the client wasn't told of yet, the oldest first. A call reports one, so that each
+/// keeps its kind, and the next call reports the next one.
+#[derive(Default)]
+struct Faults(VecDeque<DecodeError>);
+
+impl Faults {
+    /// The client hears of `fault` in its turn. Losses that wait together are one: they ask the same of
+    /// the client, and the flush that follows a report of one has nothing left to report.
+    fn note(&mut self, fault: DecodeError) {
+        match (self.0.back_mut(), fault) {
+            (Some(DecodeError::LostReferences(waiting)), DecodeError::LostReferences(why)) => {
+                *waiting = anyhow::anyhow!("{waiting:#}; {why:#}");
+            }
+            (_, fault) => self.0.push_back(fault),
+        }
+    }
+
+    fn report(&mut self) -> Result<(), DecodeError> {
+        self.0.pop_front().map_or(Ok(()), Err)
+    }
 }
 
 /// Convenience conversion for codecs that process a single frame per decode call.
